@@ -15,6 +15,7 @@ import 'services/intent_bridge.dart';
 import 'services/link_parser.dart';
 import 'services/route_optimizer.dart';
 import 'services/storage_service.dart';
+import 'theme/app_theme.dart';
 import 'widgets/batch_order_sheet.dart';
 import 'widgets/stop_editor_sheet.dart';
 
@@ -40,20 +41,8 @@ class _DeliveryNavigatorAppState extends State<DeliveryNavigatorApp> {
       title: 'Delivery Navigator',
       debugShowCheckedModeBanner: false,
       themeMode: _themeMode,
-      theme: ThemeData(
-        useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF0E7490),
-          brightness: Brightness.light,
-        ),
-      ),
-      darkTheme: ThemeData(
-        useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF10B981),
-          brightness: Brightness.dark,
-        ),
-      ),
+      theme: AppTheme.light(),
+      darkTheme: AppTheme.dark(),
       home: DeliveryHomePage(
         themeMode: _themeMode,
         onThemeModeChanged: _setThemeMode,
@@ -1312,10 +1301,10 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
   }
 
   Color _statusColor(StopStatus s) => switch (s) {
-        StopStatus.pending => Colors.blue,
-        StopStatus.delivered => Colors.green,
-        StopStatus.deferred => Colors.orange,
-        StopStatus.failed => Colors.red,
+        StopStatus.pending => AppTheme.primaryPurple,
+        StopStatus.delivered => AppTheme.successEmerald,
+        StopStatus.deferred => AppTheme.codAmber,
+        StopStatus.failed => AppTheme.urgentRose,
       };
 
   String _statusLabel(StopStatus s) => switch (s) {
@@ -1421,8 +1410,10 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
       return [
         Polyline(
           points: _roadPolyline,
-          color: _usedRealRoads ? Colors.blueAccent : Colors.cyan,
-          strokeWidth: 4.5,
+          color: _usedRealRoads
+              ? AppTheme.brightPurple
+              : AppTheme.primaryPurple.withAlpha(200),
+          strokeWidth: 5.0,
         ),
       ];
     }
@@ -1440,7 +1431,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     return [
       Polyline(
         points: pts,
-        color: Colors.blue.withAlpha(160),
+        color: AppTheme.brightPurple.withAlpha(155),
         strokeWidth: 3.5,
       ),
     ];
@@ -1557,49 +1548,76 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Material(
-                  elevation: 4,
-                  borderRadius: BorderRadius.circular(14),
+                  elevation: 6,
+                  shadowColor: AppTheme.primaryPurple.withAlpha(45),
+                  borderRadius: BorderRadius.circular(20),
                   color: cs.surface,
-                  child: Row(
-                    children: [
-                      const SizedBox(width: 12),
-                      const Icon(Icons.search, size: 20),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: TextField(
-                          controller: _searchCtrl,
-                          textInputAction: TextInputAction.search,
-                          onChanged: (_) => setState(() {}),
-                          onSubmitted: (_) => _searchPlaces(),
-                          decoration: const InputDecoration(
-                            hintText: 'ค้นหาสถานที่ในไทย...',
-                            border: InputBorder.none,
-                            isDense: true,
+                  child: Container(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(
+                        color: AppTheme.primaryPurple.withAlpha(35),
+                      ),
+                    ),
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: Row(
+                      children: [
+                        const SizedBox(width: 12),
+                        const Icon(
+                          Icons.search_rounded,
+                          size: 21,
+                          color: AppTheme.primaryPurple,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: TextField(
+                            controller: _searchCtrl,
+                            textInputAction: TextInputAction.search,
+                            onChanged: (_) => setState(() {}),
+                            onSubmitted: (_) => _searchPlaces(),
+                            decoration: const InputDecoration(
+                              hintText: 'ค้นหาสถานที่ในไทย...',
+                              filled: false,
+                              border: InputBorder.none,
+                              enabledBorder: InputBorder.none,
+                              focusedBorder: InputBorder.none,
+                              isDense: true,
+                            ),
                           ),
                         ),
-                      ),
-                      if (_searchCtrl.text.isNotEmpty)
+                        if (_searchCtrl.text.isNotEmpty)
+                          IconButton(
+                            icon: const Icon(Icons.close, size: 18),
+                            onPressed: () {
+                              _searchCtrl.clear();
+                              setState(() => _searchHits = []);
+                            },
+                          ),
                         IconButton(
-                          icon: const Icon(Icons.close, size: 18),
-                          onPressed: () {
-                            _searchCtrl.clear();
-                            setState(() => _searchHits = []);
-                          },
+                          icon: const Icon(Icons.search_rounded),
+                          tooltip: 'ค้นหา',
+                          onPressed: _searchPlaces,
                         ),
-                      IconButton(
-                        icon: const Icon(Icons.search),
-                        tooltip: 'ค้นหา',
-                        onPressed: _searchPlaces,
-                      ),
-                      Padding(
-                        padding: const EdgeInsets.only(right: 6),
-                        child: FilledButton.tonalIcon(
-                          onPressed: _pasteFromClipboard,
-                          icon: const Icon(Icons.content_paste, size: 16),
-                          label: const Text('วาง FB'),
+                        Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: FilledButton.icon(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: AppTheme.primaryPurple,
+                              foregroundColor: Colors.white,
+                              minimumSize: const Size(0, 38),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 12, vertical: 8),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(14),
+                              ),
+                            ),
+                            onPressed: _pasteFromClipboard,
+                            icon: const Icon(Icons.content_paste_go, size: 16),
+                            label: const Text('วาง FB'),
+                          ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
 
@@ -1655,42 +1673,58 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                   ),
 
                 if (_pickTarget != _PickTarget.none)
-                  Card(
+                  Container(
                     margin: const EdgeInsets.only(top: 8),
-                    color: cs.primaryContainer,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 12, vertical: 8),
-                      child: Row(
-                        children: [
-                          const Icon(Icons.touch_app),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              _pickTarget == _PickTarget.depot
-                                  ? 'แตะแผนที่เพื่อตั้งจุด Depot'
-                                  : _pickTarget == _PickTarget.moveStop
-                                      ? 'แตะแผนที่เพื่อย้ายหมุด "${_movingStop?.displayTitle ?? ''}"'
-                                      : _pickTarget == _PickTarget.editDraft
-                                          ? 'แตะแผนที่เพื่อเลือกพิกัดใหม่'
-                                          : 'โหมดปักหมุดต่อเนื่อง (${_stops.length} จุด) — แตะเพิ่มได้เรื่อยๆ',
-                              style:
-                                  const TextStyle(fontWeight: FontWeight.bold),
+                    decoration: BoxDecoration(
+                      gradient: AppTheme.purpleGradient,
+                      borderRadius: BorderRadius.circular(16),
+                      boxShadow: [
+                        BoxShadow(
+                          color: AppTheme.primaryPurple.withAlpha(80),
+                          blurRadius: 10,
+                          offset: const Offset(0, 3),
+                        ),
+                      ],
+                    ),
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 12, vertical: 8),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.touch_app, color: Colors.white),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            _pickTarget == _PickTarget.depot
+                                ? 'แตะแผนที่เพื่อตั้งจุด Depot'
+                                : _pickTarget == _PickTarget.moveStop
+                                    ? 'แตะแผนที่เพื่อย้ายหมุด "${_movingStop?.displayTitle ?? ''}"'
+                                    : _pickTarget == _PickTarget.editDraft
+                                        ? 'แตะแผนที่เพื่อเลือกพิกัดใหม่'
+                                        : 'โหมดปักหมุดต่อเนื่อง (${_stops.length} จุด) — แตะเพิ่มได้เรื่อยๆ',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.bold,
                             ),
                           ),
-                          FilledButton.tonal(
-                            onPressed: () => setState(() {
-                              _pickTarget = _PickTarget.none;
-                              _movingStop = null;
-                            }),
-                            child: Text(
-                              _pickTarget == _PickTarget.newStop
-                                  ? 'เสร็จ'
-                                  : 'ยกเลิก',
-                            ),
+                        ),
+                        FilledButton(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: Colors.white,
+                            foregroundColor: AppTheme.primaryPurple,
+                            minimumSize: const Size(0, 34),
+                            padding: const EdgeInsets.symmetric(horizontal: 14),
                           ),
-                        ],
-                      ),
+                          onPressed: () => setState(() {
+                            _pickTarget = _PickTarget.none;
+                            _movingStop = null;
+                          }),
+                          child: Text(
+                            _pickTarget == _PickTarget.newStop
+                                ? 'เสร็จ'
+                                : 'ยกเลิก',
+                          ),
+                        ),
+                      ],
                     ),
                   ),
 
@@ -1699,7 +1733,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                     _approachingStopId == nextStop.id)
                   Card(
                     margin: const EdgeInsets.only(top: 6),
-                    color: Colors.green.shade700,
+                    color: AppTheme.successEmerald,
                     child: Padding(
                       padding: const EdgeInsets.symmetric(
                           horizontal: 12, vertical: 8),
@@ -1726,7 +1760,11 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                     _stops.any(_isUnpairedPin))
                   Card(
                     margin: const EdgeInsets.only(top: 6),
-                    color: Colors.amber.shade100,
+                    color: const Color(0xFFFFFBEB),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      side: BorderSide(color: AppTheme.codAmber.withAlpha(140)),
+                    ),
                     child: Padding(
                       padding: const EdgeInsets.symmetric(
                           horizontal: 12, vertical: 6),
@@ -1745,7 +1783,13 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                               ),
                             ),
                           ),
-                          FilledButton.tonal(
+                          FilledButton(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: AppTheme.codAmber,
+                              foregroundColor: Colors.black87,
+                              minimumSize: const Size(0, 34),
+                              padding: const EdgeInsets.symmetric(horizontal: 12),
+                            ),
                             onPressed: _openBatchOrderSheet,
                             child: const Text('วางชุดจับคู่'),
                           ),
@@ -1781,17 +1825,20 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
         // 3. Floating Map Controls (Right Side)
         Positioned(
           right: 12,
-          top: 132,
+          top: 138,
           child: Column(
             children: [
               FloatingActionButton.small(
                 heroTag: 'pick_pin',
                 tooltip: 'แตะแผนที่เพื่อปักหมุด',
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
                 backgroundColor: _pickTarget == _PickTarget.newStop
-                    ? cs.primary
+                    ? AppTheme.primaryPurple
                     : cs.surface,
                 foregroundColor: _pickTarget == _PickTarget.newStop
-                    ? cs.onPrimary
+                    ? Colors.white
                     : cs.onSurface,
                 onPressed: () => setState(() {
                   _pickTarget = _pickTarget == _PickTarget.newStop
@@ -1804,6 +1851,9 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
               FloatingActionButton.small(
                 heroTag: 'fit_all',
                 tooltip: 'ซูมให้เห็นทุกจุด',
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
                 backgroundColor: cs.surface,
                 foregroundColor: cs.onSurface,
                 onPressed: _fitAllPoints,
@@ -1812,8 +1862,14 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
               const SizedBox(height: 8),
               FloatingActionButton.small(
                 heroTag: 'toggle_sat',
-                tooltip: _satelliteMode ? 'สลับเป็นแผนที่ถนน' : 'สลับเป็นภาพดาวเทียม',
-                backgroundColor: _satelliteMode ? Colors.indigo : cs.surface,
+                tooltip: _satelliteMode
+                    ? 'สลับเป็นแผนที่ถนน'
+                    : 'สลับเป็นภาพดาวเทียม',
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                backgroundColor:
+                    _satelliteMode ? AppTheme.brightPurple : cs.surface,
                 foregroundColor: _satelliteMode ? Colors.white : cs.onSurface,
                 onPressed: () =>
                     setState(() => _satelliteMode = !_satelliteMode),
@@ -1825,7 +1881,11 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                 tooltip: _autoFollowGps
                     ? 'กำลังตาม GPS อัตโนมัติ (แตะเพื่อปิด)'
                     : 'ตำแหน่งปัจจุบัน & ตามรถ',
-                backgroundColor: _autoFollowGps ? Colors.teal : cs.surface,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                backgroundColor:
+                    _autoFollowGps ? AppTheme.successEmerald : cs.surface,
                 foregroundColor: _autoFollowGps ? Colors.white : cs.onSurface,
                 onPressed: () async {
                   setState(() => _autoFollowGps = !_autoFollowGps);
@@ -1838,7 +1898,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
           ),
         ),
 
-        // 4. Draggable Bottom Queue Sheet (Easy One-Handed Flow)
+        // 4. Draggable Bottom Queue Sheet (Modern Grab / LINE MAN Style)
         DraggableScrollableSheet(
           initialChildSize: 0.46,
           minChildSize: 0.22,
@@ -1849,12 +1909,12 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
               decoration: BoxDecoration(
                 color: cs.surface,
                 borderRadius:
-                    const BorderRadius.vertical(top: Radius.circular(22)),
-                boxShadow: const [
+                    const BorderRadius.vertical(top: Radius.circular(26)),
+                boxShadow: [
                   BoxShadow(
-                    color: Colors.black26,
-                    blurRadius: 14,
-                    offset: Offset(0, -3),
+                    color: AppTheme.primaryPurple.withAlpha(38),
+                    blurRadius: 20,
+                    offset: const Offset(0, -4),
                   ),
                 ],
               ),
@@ -1870,35 +1930,41 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                         children: [
                           Center(
                             child: Container(
-                              width: 40,
-                              height: 4,
+                              width: 44,
+                              height: 4.5,
                               decoration: BoxDecoration(
-                                color: Colors.grey.withAlpha(110),
+                                color: AppTheme.primaryPurple.withAlpha(65),
                                 borderRadius: BorderRadius.circular(99),
                               ),
                             ),
                           ),
-                          const SizedBox(height: 10),
+                          const SizedBox(height: 12),
 
-                          // Compact Stats Strip
+                          // Compact Modern Stats Strip
                           Row(
                             children: [
                               _miniStat(
                                 'ส่งแล้ว',
                                 '$_deliveredCount/${_stops.length}',
-                                cs.primaryContainer,
+                                AppTheme.primaryPurple.withAlpha(24),
+                                Icons.check_circle_outline,
+                                AppTheme.primaryPurple,
                               ),
                               const SizedBox(width: 6),
                               _miniStat(
-                                'COD เก็บได้',
-                                '฿${_formatMoney(_codCollected)} / ${_formatMoney(_codTotal)}',
-                                Colors.amber.withAlpha(45),
+                                'เก็บ COD',
+                                '฿${_formatMoney(_codCollected)}/${_formatMoney(_codTotal)}',
+                                AppTheme.codAmber.withAlpha(32),
+                                Icons.payments_outlined,
+                                Colors.amber.shade800,
                               ),
                               const SizedBox(width: 6),
                               _miniStat(
                                 'ระยะ/เวลา',
-                                '${_totalDistKm.toStringAsFixed(1)} กม. • ${_totalDurationMin}น.',
-                                cs.secondaryContainer,
+                                '${_totalDistKm.toStringAsFixed(1)}กม • ${_totalDurationMin}น.',
+                                AppTheme.successEmerald.withAlpha(26),
+                                Icons.route_outlined,
+                                AppTheme.successEmerald,
                               ),
                             ],
                           ),
@@ -1910,6 +1976,8 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                               Expanded(
                                 child: FilledButton.icon(
                                   style: FilledButton.styleFrom(
+                                    backgroundColor: AppTheme.primaryPurple,
+                                    foregroundColor: Colors.white,
                                     padding: const EdgeInsets.symmetric(
                                         vertical: 10, horizontal: 6),
                                   ),
@@ -1936,10 +2004,11 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                               OutlinedButton.icon(
                                 style: OutlinedButton.styleFrom(
                                   padding: const EdgeInsets.symmetric(
-                                      vertical: 10, horizontal: 8),
+                                      vertical: 10, horizontal: 10),
                                 ),
                                 onPressed: _openBatchOrderSheet,
-                                icon: const Icon(Icons.playlist_add_check, size: 18),
+                                icon: const Icon(Icons.playlist_add_check,
+                                    size: 18),
                                 label: const Text('วางชุด',
                                     style: TextStyle(fontSize: 12)),
                               ),
@@ -1948,52 +2017,82 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                                 style: OutlinedButton.styleFrom(
                                   padding: const EdgeInsets.symmetric(
                                       vertical: 10, horizontal: 10),
-                                  minimumSize: const Size(42, 40),
+                                  minimumSize: const Size(44, 46),
                                 ),
                                 onPressed: () => _openStopEditor(),
-                                child: const Icon(Icons.add, size: 18),
+                                child: const Icon(Icons.add, size: 20),
                               ),
                             ],
                           ),
 
-                          // Next Stop Hero Card
+                          // Modern Grab/LINE MAN Style Next Stop Hero Card
                           if (nextStop != null) ...[
-                            const SizedBox(height: 10),
-                            Card(
-                              margin: EdgeInsets.zero,
-                              color: cs.primaryContainer.withAlpha(140),
-                              child: Padding(
-                                padding: const EdgeInsets.all(11),
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Row(
+                            const SizedBox(height: 12),
+                            Container(
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(20),
+                                border: Border.all(
+                                  color: AppTheme.primaryPurple.withAlpha(65),
+                                  width: 1.2,
+                                ),
+                                color: cs.surface,
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: AppTheme.primaryPurple.withAlpha(28),
+                                    blurRadius: 12,
+                                    offset: const Offset(0, 4),
+                                  ),
+                                ],
+                              ),
+                              clipBehavior: Clip.antiAlias,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Container(
+                                    decoration: const BoxDecoration(
+                                      gradient: AppTheme.purpleGradient,
+                                    ),
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 12, vertical: 8),
+                                    child: Row(
                                       children: [
-                                        const Icon(Icons.navigation, size: 16),
-                                        const SizedBox(width: 6),
+                                        const Icon(Icons.bolt,
+                                            size: 16, color: Colors.amberAccent),
+                                        const SizedBox(width: 5),
                                         const Text(
                                           'จุดส่งถัดไป',
                                           style: TextStyle(
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.bold,
+                                            fontSize: 12.5,
+                                            fontWeight: FontWeight.w800,
+                                            color: Colors.white,
                                           ),
                                         ),
                                         const Spacer(),
                                         if (nextStop.etaMinutes != null)
-                                          Text(
-                                            '~${nextStop.etaMinutes} นาที',
-                                            style: const TextStyle(
-                                              fontSize: 12,
-                                              fontWeight: FontWeight.bold,
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(
+                                                horizontal: 8, vertical: 2),
+                                            decoration: BoxDecoration(
+                                              color: Colors.white.withAlpha(42),
+                                              borderRadius:
+                                                  BorderRadius.circular(99),
+                                            ),
+                                            child: Text(
+                                              '~${nextStop.etaMinutes} นาที',
+                                              style: const TextStyle(
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w700,
+                                                color: Colors.white,
+                                              ),
                                             ),
                                           ),
                                         if (nextStop.codAmount > 0) ...[
-                                          const SizedBox(width: 8),
+                                          const SizedBox(width: 6),
                                           Container(
                                             padding: const EdgeInsets.symmetric(
-                                                horizontal: 7, vertical: 2),
+                                                horizontal: 8, vertical: 2),
                                             decoration: BoxDecoration(
-                                              color: Colors.amber.withAlpha(60),
+                                              color: AppTheme.codAmber,
                                               borderRadius:
                                                   BorderRadius.circular(99),
                                             ),
@@ -2001,73 +2100,110 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                                               'COD ฿${_formatMoney(nextStop.codAmount)}',
                                               style: const TextStyle(
                                                 fontSize: 11.5,
-                                                fontWeight: FontWeight.bold,
+                                                fontWeight: FontWeight.w900,
+                                                color: Colors.black87,
                                               ),
                                             ),
                                           ),
                                         ],
                                       ],
                                     ),
-                                    const SizedBox(height: 4),
-                                    Text(
-                                      nextStop.displayTitle,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        fontSize: 15.5,
-                                        fontWeight: FontWeight.w800,
-                                      ),
-                                    ),
-                                    if (nextStop.note.isNotEmpty)
-                                      Text(
-                                        nextStop.note,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(fontSize: 12),
-                                      ),
-                                    const SizedBox(height: 8),
-                                    Row(
+                                  ),
+                                  Padding(
+                                    padding: const EdgeInsets.fromLTRB(
+                                        12, 10, 12, 12),
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
                                       children: [
-                                        Expanded(
-                                          child: FilledButton.icon(
-                                            onPressed: () =>
-                                                _navigateSingle(nextStop),
-                                            icon: const Icon(Icons.navigation,
-                                                size: 16),
-                                            label: const Text('นำทาง'),
+                                        Text(
+                                          nextStop.displayTitle,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 16.5,
+                                            fontWeight: FontWeight.w900,
                                           ),
                                         ),
-                                        if (nextStop.phone.isNotEmpty) ...[
-                                          const SizedBox(width: 6),
-                                          FilledButton.tonal(
-                                            onPressed: () =>
-                                                _callPhone(nextStop.phone),
-                                            child: const Icon(Icons.phone,
-                                                size: 18),
+                                        if (nextStop.note.isNotEmpty) ...[
+                                          const SizedBox(height: 2),
+                                          Text(
+                                            nextStop.note,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              fontSize: 12.5,
+                                              color: Colors.grey,
+                                            ),
                                           ),
                                         ],
-                                        const SizedBox(width: 6),
-                                        FilledButton.tonalIcon(
-                                          onPressed: () =>
-                                              _markDelivered(nextStop),
-                                          icon:
-                                              const Icon(Icons.check, size: 16),
-                                          label: const Text('ส่งแล้ว'),
-                                        ),
-                                        const SizedBox(width: 4),
-                                        IconButton(
-                                          tooltip: 'ถ่ายรูปหลักฐาน + ส่งแล้ว',
-                                          onPressed: () => _markDelivered(
-                                              nextStop,
-                                              withPhoto: true),
-                                          icon: const Icon(
-                                              Icons.camera_alt_outlined,
-                                              size: 20),
+                                        const SizedBox(height: 10),
+                                        Row(
+                                          children: [
+                                            Expanded(
+                                              flex: 3,
+                                              child: FilledButton.icon(
+                                                style: FilledButton.styleFrom(
+                                                  backgroundColor:
+                                                      AppTheme.primaryPurple,
+                                                  foregroundColor: Colors.white,
+                                                ),
+                                                onPressed: () =>
+                                                    _navigateSingle(nextStop),
+                                                icon: const Icon(
+                                                    Icons.navigation,
+                                                    size: 17),
+                                                label: const Text('นำทาง'),
+                                              ),
+                                            ),
+                                            if (nextStop.phone.isNotEmpty) ...[
+                                              const SizedBox(width: 6),
+                                              FilledButton.tonal(
+                                                style: FilledButton.styleFrom(
+                                                  minimumSize:
+                                                      const Size(46, 46),
+                                                  padding: EdgeInsets.zero,
+                                                ),
+                                                onPressed: () =>
+                                                    _callPhone(nextStop.phone),
+                                                child: const Icon(Icons.phone,
+                                                    size: 20),
+                                              ),
+                                            ],
+                                            const SizedBox(width: 6),
+                                            Expanded(
+                                              flex: 3,
+                                              child: FilledButton.icon(
+                                                style: FilledButton.styleFrom(
+                                                  backgroundColor:
+                                                      AppTheme.successEmerald,
+                                                  foregroundColor: Colors.white,
+                                                ),
+                                                onPressed: () =>
+                                                    _markDelivered(nextStop),
+                                                icon: const Icon(
+                                                    Icons.check_circle,
+                                                    size: 17),
+                                                label: const Text('ส่งแล้ว'),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 4),
+                                            IconButton.filledTonal(
+                                              tooltip:
+                                                  'ถ่ายรูปหลักฐาน + ส่งแล้ว',
+                                              onPressed: () => _markDelivered(
+                                                  nextStop,
+                                                  withPhoto: true),
+                                              icon: const Icon(
+                                                  Icons.camera_alt_outlined,
+                                                  size: 20),
+                                            ),
+                                          ],
                                         ),
                                       ],
                                     ),
-                                  ],
-                                ),
+                                  ),
+                                ],
                               ),
                             ),
                           ],
@@ -2180,19 +2316,40 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     );
   }
 
-  Widget _miniStat(String label, String value, Color bg) {
+  Widget _miniStat(
+    String label,
+    String value,
+    Color bg,
+    IconData icon,
+    Color iconColor,
+  ) {
     return Expanded(
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 8),
         decoration: BoxDecoration(
           color: bg,
-          borderRadius: BorderRadius.circular(11),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: iconColor.withAlpha(45)),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(label, style: const TextStyle(fontSize: 10.5)),
-            const SizedBox(height: 1),
+            Row(
+              children: [
+                Icon(icon, size: 13, color: iconColor),
+                const SizedBox(width: 4),
+                Expanded(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                        fontSize: 10.5, fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 2),
             Text(
               value,
               maxLines: 1,
@@ -2236,22 +2393,37 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
       if (stop.phone.isNotEmpty) stop.phone,
     ];
 
+    final unpaired = _isUnpairedPin(stop);
     return Container(
       key: ValueKey(stop.id),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
       child: Card(
         margin: EdgeInsets.zero,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: BorderSide(
+            color: unpaired
+                ? AppTheme.codAmber.withAlpha(170)
+                : Colors.black.withAlpha(12),
+            width: unpaired ? 1.4 : 1,
+          ),
+        ),
         child: ListTile(
-          contentPadding: const EdgeInsets.fromLTRB(10, 4, 4, 4),
-          leading: CircleAvatar(
-            radius: 17,
-            backgroundColor: _statusColor(stop.status),
+          contentPadding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
+          leading: Container(
+            width: 36,
+            height: 36,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: _statusColor(stop.status),
+              borderRadius: BorderRadius.circular(12),
+            ),
             child: Text(
               '${index + 1}',
               style: const TextStyle(
                 color: Colors.white,
-                fontWeight: FontWeight.bold,
-                fontSize: 13,
+                fontWeight: FontWeight.w800,
+                fontSize: 14,
               ),
             ),
           ),
@@ -2324,10 +2496,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
   Widget _buildSettingsTab() {
     return Scaffold(
       appBar: AppBar(
-        title: const Text(
-          'ตั้งค่า & คู่มือ',
-          style: TextStyle(fontWeight: FontWeight.bold),
-        ),
+        title: const Text('ตั้งค่า & คู่มือ'),
       ),
       body: ListView(
         padding: const EdgeInsets.all(14),
@@ -2336,12 +2505,21 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
             child: Column(
               children: [
                 ListTile(
-                  leading: Icon(
-                    _vehicle == 'car'
-                        ? Icons.directions_car
-                        : Icons.two_wheeler,
+                  leading: Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: AppTheme.softPurple,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Icon(
+                      _vehicle == 'car'
+                          ? Icons.directions_car
+                          : Icons.two_wheeler,
+                      color: AppTheme.primaryPurple,
+                    ),
                   ),
-                  title: const Text('ยานพาหนะสำหรับ Google Maps'),
+                  title: const Text('ยานพาหนะสำหรับ Google Maps',
+                      style: TextStyle(fontWeight: FontWeight.w700)),
                   subtitle: Text(
                       _vehicle == 'car' ? 'รถยนต์ (Driving)' : 'มอเตอร์ไซค์ (Two-wheeler)'),
                   trailing: SegmentedButton<String>(
@@ -2358,8 +2536,19 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                 ),
                 const Divider(height: 1),
                 ListTile(
-                  leading: const Icon(Icons.brightness_6_outlined),
-                  title: const Text('ธีมหน้าจอ'),
+                  leading: Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: AppTheme.softPurple,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: const Icon(
+                      Icons.brightness_6_outlined,
+                      color: AppTheme.primaryPurple,
+                    ),
+                  ),
+                  title: const Text('ธีมหน้าจอ',
+                      style: TextStyle(fontWeight: FontWeight.w700)),
                   trailing: SegmentedButton<ThemeMode>(
                     segments: const [
                       ButtonSegment(value: ThemeMode.system, label: Text('ออโต้')),
@@ -2376,16 +2565,31 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
               ],
             ),
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 12),
           Card(
             child: Padding(
               padding: const EdgeInsets.all(14),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text(
-                    'จุดกลับ Depot (ไม่บังคับ)',
-                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: AppTheme.softPurple,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: const Icon(Icons.home_work_outlined,
+                            color: AppTheme.primaryPurple, size: 20),
+                      ),
+                      const SizedBox(width: 10),
+                      const Text(
+                        'จุดกลับ Depot (ไม่บังคับ)',
+                        style: TextStyle(
+                            fontSize: 15.5, fontWeight: FontWeight.w800),
+                      ),
+                    ],
                   ),
                   const SizedBox(height: 6),
                   SwitchListTile(
@@ -2403,11 +2607,10 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                     controller: _depotCtrl,
                     decoration: const InputDecoration(
                       labelText: 'ชื่อหรือพิกัด Depot',
-                      border: OutlineInputBorder(),
                       isDense: true,
                     ),
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 10),
                   Row(
                     children: [
                       Expanded(
@@ -2425,7 +2628,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                       ),
                       if (_depot != null) ...[
                         const SizedBox(width: 8),
-                        IconButton(
+                        IconButton.filledTonal(
                           tooltip: 'ล้าง Depot',
                           icon: const Icon(Icons.delete_outline,
                               color: Colors.red),
@@ -2445,32 +2648,50 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
               ),
             ),
           ),
-          const SizedBox(height: 10),
-          const Card(
+          const SizedBox(height: 12),
+          Card(
             child: Padding(
-              padding: EdgeInsets.all(14),
+              padding: const EdgeInsets.all(14),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    'วิธีรับพิกัดจาก Facebook / Messenger',
-                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: AppTheme.softPurple,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: const Icon(Icons.menu_book_outlined,
+                            color: AppTheme.primaryPurple, size: 20),
+                      ),
+                      const SizedBox(width: 10),
+                      const Text(
+                        'วิธีรับพิกัดจาก Facebook / Messenger',
+                        style: TextStyle(
+                            fontSize: 15.5, fontWeight: FontWeight.w800),
+                      ),
+                    ],
                   ),
-                  SizedBox(height: 8),
-                  Text(
+                  const SizedBox(height: 8),
+                  const Text(
                     '1. กดที่หมุดพิกัดหรือลิงก์แผนที่ (maps.app.goo.gl) ในแชท แล้วเลือกเปิดด้วย "Delivery Navigator"\n'
                     '2. หรือกดค้างที่ข้อความลูกค้าที่มีลิงก์+เบอร์โทร+ยอด COD แล้วกด แชร์ → Delivery Navigator\n'
                     '3. หรือคัดลอกข้อความแล้วกลับมาแตะปุ่ม "วาง FB" ด้านบนแผนที่\n'
                     '4. กด "เรียงถนนจริง" เพื่อจัดลำดับตามถนนจริงด้วย OSRM (ฟรี) แล้วกดนำทางทีละจุดหรือส่ง 10 จุดเข้า Google Maps',
-                    style: TextStyle(height: 1.5),
+                    style: TextStyle(height: 1.55),
                   ),
                 ],
               ),
             ),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 14),
           OutlinedButton.icon(
-            style: OutlinedButton.styleFrom(foregroundColor: Colors.red),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: AppTheme.urgentRose,
+              side: BorderSide(color: AppTheme.urgentRose.withAlpha(110)),
+            ),
             onPressed: () async {
               final ok = await showDialog<bool>(
                 context: context,

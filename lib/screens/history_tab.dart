@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/delivery_models.dart';
 import '../services/intent_bridge.dart';
+import '../theme/app_theme.dart';
 
 class HistoryTab extends StatelessWidget {
   const HistoryTab({
@@ -242,61 +243,90 @@ class HistoryTab extends StatelessWidget {
           : ListView(
               padding: const EdgeInsets.all(12),
               children: [
-                Card(
-                  color: Theme.of(context).colorScheme.primaryContainer,
-                  child: Padding(
-                    padding: const EdgeInsets.all(14),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                'สรุปสะสม ${history.length} รอบ (ส่งสำเร็จ $grandDelivered จุด)',
-                                style: const TextStyle(
-                                    fontWeight: FontWeight.bold),
-                              ),
-                            ),
-                            Text(
-                              'รวม ฿${_formatMoney(grandCash + grandTransfer)}',
+                Container(
+                  decoration: BoxDecoration(
+                    gradient: AppTheme.purpleGradient,
+                    borderRadius: BorderRadius.circular(22),
+                    boxShadow: [
+                      BoxShadow(
+                        color: AppTheme.primaryPurple.withAlpha(70),
+                        blurRadius: 14,
+                        offset: const Offset(0, 5),
+                      ),
+                    ],
+                  ),
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              'สรุปสะสม ${history.length} รอบ • สำเร็จ $grandDelivered จุด',
                               style: const TextStyle(
-                                fontSize: 17,
-                                fontWeight: FontWeight.w900,
+                                color: Colors.white70,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
                               ),
                             ),
-                          ],
+                          ),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 9, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: Colors.white.withAlpha(40),
+                              borderRadius: BorderRadius.circular(99),
+                            ),
+                            child: const Text(
+                              'COD Ledger',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        '฿${_formatMoney(grandCash + grandTransfer)}',
+                        style: const TextStyle(
+                          fontSize: 28,
+                          fontWeight: FontWeight.w900,
+                          color: Colors.white,
                         ),
-                        const SizedBox(height: 8),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: _StatPill(
-                                label: '💵 เงินสด',
-                                value: '฿${_formatMoney(grandCash)}',
-                              ),
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _StatPill(
+                              label: '💵 เงินสด',
+                              value: '฿${_formatMoney(grandCash)}',
                             ),
-                            const SizedBox(width: 6),
-                            Expanded(
-                              child: _StatPill(
-                                label: '📱 โอน',
-                                value: '฿${_formatMoney(grandTransfer)}',
-                              ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: _StatPill(
+                              label: '📱 โอน',
+                              value: '฿${_formatMoney(grandTransfer)}',
                             ),
-                            const SizedBox(width: 6),
-                            Expanded(
-                              child: _StatPill(
-                                label: '⛽ ค่าใช้จ่าย',
-                                value: '฿${_formatMoney(grandExpense)}',
-                              ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: _StatPill(
+                              label: '⛽ ค่าใช้จ่าย',
+                              value: '฿${_formatMoney(grandExpense)}',
                             ),
-                          ],
-                        ),
-                      ],
-                    ),
+                          ),
+                        ],
+                      ),
+                    ],
                   ),
                 ),
-                const SizedBox(height: 8),
+                const SizedBox(height: 12),
                 ...history.map((round) {
                   final unfinished = round.stops
                       .where((s) => s.status != StopStatus.delivered)
@@ -304,23 +334,47 @@ class HistoryTab extends StatelessWidget {
                   return Card(
                     margin: const EdgeInsets.only(bottom: 10),
                     child: ExpansionTile(
+                      shape: const Border(),
+                      collapsedShape: const Border(),
+                      leading: Container(
+                        width: 40,
+                        height: 40,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: AppTheme.softPurple,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: const Icon(
+                          Icons.receipt_long_rounded,
+                          color: AppTheme.primaryPurple,
+                          size: 20,
+                        ),
+                      ),
                       tilePadding: const EdgeInsets.symmetric(
-                          horizontal: 14, vertical: 4),
+                          horizontal: 14, vertical: 6),
                       title: Text(
                         _formatDate(round.finishedAt),
-                        style: const TextStyle(fontWeight: FontWeight.bold),
+                        style: const TextStyle(fontWeight: FontWeight.w800),
                       ),
                       subtitle: Text(
                         'ส่งแล้ว ${round.deliveredCount}/${round.totalCount} จุด'
                         ' • สด ฿${_formatMoney(round.cashCollected)} | โอน ฿${_formatMoney(round.transferCollected)}'
                         '${round.totalExpenses > 0 ? ' • จ่าย ฿${_formatMoney(round.totalExpenses)}' : ''}',
                       ),
-                      trailing: Text(
-                        '฿${_formatMoney(round.codCollected)}',
-                        style: const TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w800,
-                          color: Colors.amber,
+                      trailing: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: AppTheme.codAmber.withAlpha(35),
+                          borderRadius: BorderRadius.circular(99),
+                        ),
+                        child: Text(
+                          '฿${_formatMoney(round.codCollected)}',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w800,
+                            color: Colors.amber.shade800,
+                          ),
                         ),
                       ),
                       childrenPadding:
@@ -462,18 +516,27 @@ class _StatPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surface.withAlpha(180),
-        borderRadius: BorderRadius.circular(10),
+        color: Colors.white.withAlpha(36),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Colors.white.withAlpha(45)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(label, style: const TextStyle(fontSize: 11)),
+          Text(
+            label,
+            style: const TextStyle(fontSize: 11, color: Colors.white70),
+          ),
+          const SizedBox(height: 1),
           Text(
             value,
-            style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800),
+            style: const TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w800,
+              color: Colors.white,
+            ),
           ),
         ],
       ),

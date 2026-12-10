@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/delivery_models.dart';
 import '../services/link_parser.dart';
+import '../theme/app_theme.dart';
 
 class BatchOrderSheet extends StatefulWidget {
   const BatchOrderSheet({
@@ -186,16 +187,29 @@ class _BatchOrderSheetState extends State<BatchOrderSheet> {
             children: [
               Row(
                 children: [
+                  Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: AppTheme.softPurple,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: const Icon(
+                      Icons.playlist_add_check,
+                      color: AppTheme.primaryPurple,
+                      size: 20,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
                   const Expanded(
                     child: Text(
                       'วางหลายออเดอร์ทีเดียว (จับคู่ลงหมุด)',
                       style:
-                          TextStyle(fontSize: 16.5, fontWeight: FontWeight.bold),
+                          TextStyle(fontSize: 16.5, fontWeight: FontWeight.w800),
                     ),
                   ),
-                  IconButton(
+                  IconButton.filledTonal(
                     onPressed: () => Navigator.pop(context),
-                    icon: const Icon(Icons.close),
+                    icon: const Icon(Icons.close, size: 18),
                   ),
                 ],
               ),
@@ -328,44 +342,64 @@ class _BatchOrderSheetState extends State<BatchOrderSheet> {
     ColorScheme cs,
   ) {
     final ok = targetIdx != null;
-    return ListTile(
-      dense: true,
-      contentPadding: EdgeInsets.zero,
-      onTap: () => _pickManualStop(orderIdx, targetIdx),
-      leading: CircleAvatar(
-        radius: 16,
-        backgroundColor: ok ? cs.primary : Colors.orange,
-        child: Text(
-          ok ? '${targetIdx + 1}' : '?',
-          style: const TextStyle(
-            color: Colors.white,
-            fontSize: 12,
-            fontWeight: FontWeight.bold,
+    return Card(
+      margin: const EdgeInsets.symmetric(vertical: 3),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(
+          color: ok
+              ? AppTheme.primaryPurple.withAlpha(40)
+              : AppTheme.codAmber.withAlpha(140),
+        ),
+      ),
+      child: ListTile(
+        dense: true,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+        onTap: () => _pickManualStop(orderIdx, targetIdx),
+        leading: Container(
+          width: 32,
+          height: 32,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: ok ? AppTheme.primaryPurple : AppTheme.codAmber,
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Text(
+            ok ? '${targetIdx + 1}' : '?',
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 12.5,
+              fontWeight: FontWeight.w800,
+            ),
           ),
         ),
-      ),
-      title: Text(
-        order.title,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: const TextStyle(fontWeight: FontWeight.w700),
-      ),
-      subtitle: Text(
-        [
-          ok
-              ? '→ จุดที่ ${targetIdx + 1} (${widget.stops[targetIdx].displayTitle})'
-              : '⚠️ แตะเพื่อเลือกจุดที่ต้องการจับคู่',
-          if (order.phone.isNotEmpty) '📞 ${order.phone}',
-          if (order.codAmount > 0) 'COD ฿${order.codAmount.round()}',
-        ].join(' • '),
-        maxLines: 2,
-        overflow: TextOverflow.ellipsis,
-        style: TextStyle(
-          fontSize: 11.5,
-          color: ok ? null : Colors.orange,
+        title: Text(
+          order.title,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontWeight: FontWeight.w700),
+        ),
+        subtitle: Text(
+          [
+            ok
+                ? '→ จุดที่ ${targetIdx + 1} (${widget.stops[targetIdx].displayTitle})'
+                : '⚠️ แตะเพื่อเลือกจุดที่ต้องการจับคู่',
+            if (order.phone.isNotEmpty) '📞 ${order.phone}',
+            if (order.codAmount > 0) 'COD ฿${order.codAmount.round()}',
+          ].join(' • '),
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: 11.5,
+            color: ok ? null : Colors.orange.shade800,
+          ),
+        ),
+        trailing: const Icon(
+          Icons.edit_location_alt_outlined,
+          size: 18,
+          color: AppTheme.primaryPurple,
         ),
       ),
-      trailing: const Icon(Icons.edit_location_alt_outlined, size: 18),
     );
   }
 }

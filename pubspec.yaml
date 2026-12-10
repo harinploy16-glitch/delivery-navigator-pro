@@ -1,7 +1,7 @@
 name: delivery_navigator
 description: Delivery Navigator Pro - Fast delivery route planner with Facebook/Messenger pin intake, real-road routing, COD tracking, and delivery history.
 publish_to: 'none'
-version: 4.1.0+5
+version: 4.2.0+6
 
 environment:
   sdk: '>=3.4.0 <4.0.0'

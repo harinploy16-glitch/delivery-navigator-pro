@@ -51,8 +51,11 @@ jobs:
           # Remove Flutter template widget_test.dart if flutter create generated one
           rm -f test/widget_test.dart
 
-          # Apply custom AndroidManifest.xml (geo:, maps.app.goo.gl, ACTION_SEND Share Sheet)
+          # Apply custom AndroidManifest.xml & Purple Launcher Icons
           cp android_overrides/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+          if [[ -d android_overrides/res ]]; then
+            cp -r android_overrides/res/* android/app/src/main/res/
+          fi
 
           # Apply custom MainActivity.kt (Intent MethodChannel bridge)
           mkdir -p android/app/src/main/kotlin/com/example/delivery_navigator
@@ -113,13 +116,11 @@ jobs:
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v4.1.${{ github.run_number }}
-          name: Delivery Navigator Pro v4.1.${{ github.run_number }}
+          tag_name: v4.2.${{ github.run_number }}
+          name: Delivery Navigator Pro v4.2.${{ github.run_number }}
           body: |
-            อัปเดต **Delivery Navigator Pro v4.1** (Build #${{ github.run_number }})
-            - ปักหมุดต่อเนื่องบนแมพ + ย้ายตำแหน่งหมุด 1 แตะ + ขอบสีเตือนหมุดเปล่าที่ยังไม่จับคู่
-            - วางชุดออเดอร์จับคู่ลงหมุด (แก้จอคีย์บอร์ดล้น, รองรับ 13)/#14:/จุดที่ 15 และแตะเลือกหมุดรายข้อได้)
-            - สลับแผนที่ถนน OpenStreetMap ↔ ภาพถ่ายดาวเทียมฟรี (ไม่ต้องใช้ API Key)
-            - Live GPS ลูกศรตามหัวรถ + เตือนเข้าใกล้จุดส่ง <100 ม. + แจ้งเตือนจุดซ้ำรวมกล่อง
-            - ล็อกลำดับจุดส่ง + Undo 5 วินาทีหลังส่งสำเร็จ + บัญชีแยกเงินสด/โอน/ค่าน้ำมัน & แชร์ CSV
+            อัปเดต **Delivery Navigator Pro v4.2** (Build #${{ github.run_number }})
+            - ปรับโฉม UI ใหม่สไตล์แอปเดลิเวอรี่สมัยใหม่ (โทนสีม่วงพรีเมียม + การ์ดโค้ง + ปุ่มใหญ่กดง่าย)
+            - ไอคอนแอปสีม่วงดีไซน์ใหม่
+            - คงทุกฟีเจอร์และขั้นตอนการใช้งานเดิมครบถ้วน (ปักหมุดต่อเนื่อง, จับคู่ออเดอร์, สลับดาวเทียม, ย้ายหมุด, ล็อกลำดับ, Live GPS + เตือน <100 ม., บัญชีแยกสด/โอน/ค่าน้ำมัน & CSV)
           files: artifacts/Delivery-Navigator-Pro-release.apk

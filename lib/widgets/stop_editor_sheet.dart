@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import '../models/delivery_models.dart';
 import '../services/link_parser.dart';
+import '../theme/app_theme.dart';
 
 class StopEditorResult {
   StopEditorResult({
@@ -226,29 +227,47 @@ class _StopEditorSheetState extends State<StopEditorSheet> {
           children: [
             Row(
               children: [
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: AppTheme.softPurple,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: const Icon(
+                    Icons.edit_location_alt_outlined,
+                    color: AppTheme.primaryPurple,
+                    size: 20,
+                  ),
+                ),
+                const SizedBox(width: 10),
                 Expanded(
                   child: Text(
-                    widget.isEditing ? 'เพิ่มรายละเอียด / แก้ไขจุดส่ง' : 'เพิ่มจุดจัดส่ง',
+                    widget.isEditing
+                        ? 'เพิ่มรายละเอียด / แก้ไขจุดส่ง'
+                        : 'เพิ่มจุดจัดส่ง',
                     style: const TextStyle(
                       fontSize: 18,
-                      fontWeight: FontWeight.bold,
+                      fontWeight: FontWeight.w800,
                     ),
                   ),
                 ),
-                IconButton(
+                IconButton.filledTonal(
                   onPressed: () => Navigator.pop(context),
-                  icon: const Icon(Icons.close),
+                  icon: const Icon(Icons.close, size: 18),
                 ),
               ],
             ),
 
+            const SizedBox(height: 10),
             // Smart One-Paste Box (ALWAYS visible — both when editing marked pins & adding new!)
             Container(
-              padding: const EdgeInsets.all(10),
+              padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
-                color: cs.primaryContainer.withAlpha(90),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: cs.primary.withAlpha(100)),
+                color: AppTheme.primaryPurple.withAlpha(18),
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(
+                  color: AppTheme.primaryPurple.withAlpha(75),
+                ),
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
