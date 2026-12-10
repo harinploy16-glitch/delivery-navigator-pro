@@ -16,6 +16,7 @@ class DeliveryStop {
     this.paymentMethod = PaymentMethod.none,
     this.parcelCount = 1,
     this.lockedOrder = false,
+    this.hasCustomerInfo = false,
     this.note = '',
     this.lat,
     this.lng,
@@ -35,6 +36,7 @@ class DeliveryStop {
   PaymentMethod paymentMethod;
   int parcelCount;
   bool lockedOrder;
+  bool hasCustomerInfo;
   String note;
   double? lat;
   double? lng;
@@ -65,6 +67,7 @@ class DeliveryStop {
     PaymentMethod? paymentMethod,
     int? parcelCount,
     bool? lockedOrder,
+    bool? hasCustomerInfo,
     String? note,
     double? lat,
     double? lng,
@@ -84,6 +87,7 @@ class DeliveryStop {
       paymentMethod: paymentMethod ?? this.paymentMethod,
       parcelCount: parcelCount ?? this.parcelCount,
       lockedOrder: lockedOrder ?? this.lockedOrder,
+      hasCustomerInfo: hasCustomerInfo ?? this.hasCustomerInfo,
       note: note ?? this.note,
       lat: lat ?? this.lat,
       lng: lng ?? this.lng,
@@ -105,6 +109,7 @@ class DeliveryStop {
         'paymentMethod': paymentMethod.name,
         'parcelCount': parcelCount,
         'lockedOrder': lockedOrder,
+        'hasCustomerInfo': hasCustomerInfo,
         'note': note,
         'lat': lat,
         'lng': lng,
@@ -128,6 +133,9 @@ class DeliveryStop {
         ),
         parcelCount: (json['parcelCount'] as num?)?.toInt() ?? 1,
         lockedOrder: json['lockedOrder'] == true,
+        hasCustomerInfo: json['hasCustomerInfo'] as bool? ??
+            ((json['phone'] as String? ?? '').isNotEmpty ||
+                ((json['codAmount'] as num?)?.toDouble() ?? 0) > 0),
         note: json['note'] as String? ?? '',
         lat: (json['lat'] as num?)?.toDouble(),
         lng: (json['lng'] as num?)?.toDouble(),

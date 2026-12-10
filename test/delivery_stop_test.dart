@@ -17,6 +17,7 @@ void main() {
         paymentMethod: PaymentMethod.transfer,
         parcelCount: 3,
         lockedOrder: true,
+        hasCustomerInfo: true,
         note: 'ฝากป้อมยาม',
         lat: 13.7812,
         lng: 100.6291,
@@ -33,10 +34,24 @@ void main() {
       expect(restored.paymentMethod, PaymentMethod.transfer);
       expect(restored.parcelCount, 3);
       expect(restored.lockedOrder, isTrue);
+      expect(restored.hasCustomerInfo, isTrue);
       expect(restored.priority, StopPriority.first);
       expect(restored.status, StopStatus.delivered);
       expect(restored.point?.latitude, 13.7812);
       expect(restored.completedAt, now);
+
+      // Even if reverse-geocoded street name overwrites customerName/address,
+      // hasCustomerInfo stays false until paired or edited.
+      final geocodedPin = DeliveryStop(
+        id: '002',
+        customerName: 'ถนนสุขุมวิท คลองเตย',
+        address: 'ถนนสุขุมวิท คลองเตย',
+        lat: 13.7300,
+        lng: 100.5600,
+      );
+      expect(geocodedPin.hasCustomerInfo, isFalse);
+      final restoredPin = DeliveryStop.fromJson(geocodedPin.toJson());
+      expect(restoredPin.hasCustomerInfo, isFalse);
     });
 
     test('computes DeliveryRound cash/transfer COD and net cash after expenses', () {

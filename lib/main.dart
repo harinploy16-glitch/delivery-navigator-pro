@@ -231,6 +231,9 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                 address: parsed.address,
                 phone: parsed.phone,
                 codAmount: parsed.codAmount,
+                hasCustomerInfo: parsed.phone.isNotEmpty ||
+                    parsed.codAmount > 0 ||
+                    parsed.note.isNotEmpty,
                 note: parsed.note,
                 lat: parsed.point!.latitude,
                 lng: parsed.point!.longitude,
@@ -266,6 +269,9 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
         address: parsed.address,
         phone: parsed.phone,
         codAmount: parsed.codAmount,
+        hasCustomerInfo: parsed.phone.isNotEmpty ||
+            parsed.codAmount > 0 ||
+            parsed.note.isNotEmpty,
         note: parsed.note,
         lat: parsed.point?.latitude,
         lng: parsed.point?.longitude,
@@ -443,10 +449,8 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
   }
 
   bool _isUnpairedPin(DeliveryStop s) {
-    final looksDefaultName = s.customerName.trim().isEmpty ||
-        s.customerName.trim().startsWith('จุดที่ ');
     return s.status == StopStatus.pending &&
-        looksDefaultName &&
+        !s.hasCustomerInfo &&
         s.phone.trim().isEmpty &&
         s.codAmount == 0;
   }
@@ -726,6 +730,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
           if (order.phone.isNotEmpty) s.phone = order.phone;
           s.codAmount = order.codAmount;
           if (order.note.isNotEmpty) s.note = order.note;
+          s.hasCustomerInfo = true;
         }
       }
     });
@@ -771,6 +776,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     }
 
     if (result.stop != null) {
+      result.stop!.hasCustomerInfo = true;
       setState(() {
         if (isEditing) {
           final idx = _stops.indexWhere((s) => s.id == result.stop!.id);
@@ -1369,8 +1375,8 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
       markers.add(
         Marker(
           point: stop.point!,
-          width: 36,
-          height: 36,
+          width: unpaired ? 40 : 36,
+          height: unpaired ? 40 : 36,
           child: GestureDetector(
             onTap: () => _showStopMenu(stop),
             child: Container(
@@ -1380,11 +1386,19 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                 shape: BoxShape.circle,
                 border: Border.all(
                   color: unpaired ? Colors.amberAccent : Colors.white,
-                  width: unpaired ? 3.2 : 2.5,
+                  width: unpaired ? 3.8 : 2.5,
                 ),
-                boxShadow: const [
-                  BoxShadow(color: Colors.black38, blurRadius: 5),
-                ],
+                boxShadow: unpaired
+                    ? const [
+                        BoxShadow(
+                          color: Colors.amber,
+                          blurRadius: 8,
+                          spreadRadius: 1.5,
+                        ),
+                      ]
+                    : const [
+                        BoxShadow(color: Colors.black38, blurRadius: 5),
+                      ],
               ),
               child: Text(
                 '${i + 1}',
@@ -2212,6 +2226,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
         : '';
     final subtitleParts = <String>[
       _statusLabel(stop.status),
+      if (_isUnpairedPin(stop)) '⚠️ ยังไม่ใส่ข้อมูล',
       if (stop.parcelCount > 1) '${stop.parcelCount} ชิ้น',
       if (stop.legDistanceKm != null)
         '${stop.legDistanceKm!.toStringAsFixed(1)} กม.',
