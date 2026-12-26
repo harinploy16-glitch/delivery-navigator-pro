@@ -6,10 +6,72 @@ enum StopPriority { normal, first, last }
 
 enum PaymentMethod { none, cash, transfer }
 
+class DeliveryClient {
+  DeliveryClient({
+    required this.id,
+    required this.name,
+    required this.colorValue,
+  });
+
+  final String id;
+  String name;
+  int colorValue;
+
+  static const List<int> presetColorValues = [
+    0xFF0284C7, // Sky Blue
+    0xFFEA580C, // Deep Orange
+    0xFF7C3AED, // Violet
+    0xFFDB2777, // Pink
+    0xFF059669, // Emerald
+    0xFFD97706, // Amber
+    0xFFDC2626, // Red
+    0xFF4F46E5, // Indigo
+  ];
+
+  static List<DeliveryClient> defaultClients() => [
+        DeliveryClient(
+          id: 'client_1',
+          name: 'ลูกค้าเจ้าที่ 1',
+          colorValue: presetColorValues[0],
+        ),
+        DeliveryClient(
+          id: 'client_2',
+          name: 'ลูกค้าเจ้าที่ 2',
+          colorValue: presetColorValues[1],
+        ),
+      ];
+
+  DeliveryClient copyWith({
+    String? id,
+    String? name,
+    int? colorValue,
+  }) {
+    return DeliveryClient(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      colorValue: colorValue ?? this.colorValue,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'colorValue': colorValue,
+      };
+
+  factory DeliveryClient.fromJson(Map<String, dynamic> json) => DeliveryClient(
+        id: json['id'] as String,
+        name: json['name'] as String? ?? 'ลูกค้า',
+        colorValue:
+            (json['colorValue'] as num?)?.toInt() ?? presetColorValues[0],
+      );
+}
+
 class DeliveryStop {
   DeliveryStop({
     required this.id,
     required this.address,
+    this.clientId = '',
     this.customerName = '',
     this.phone = '',
     this.codAmount = 0,
@@ -29,6 +91,7 @@ class DeliveryStop {
   });
 
   final String id;
+  String clientId;
   String address;
   String customerName;
   String phone;
@@ -60,6 +123,7 @@ class DeliveryStop {
 
   DeliveryStop copyWith({
     String? id,
+    String? clientId,
     String? address,
     String? customerName,
     String? phone,
@@ -80,6 +144,7 @@ class DeliveryStop {
   }) {
     return DeliveryStop(
       id: id ?? this.id,
+      clientId: clientId ?? this.clientId,
       address: address ?? this.address,
       customerName: customerName ?? this.customerName,
       phone: phone ?? this.phone,
@@ -102,6 +167,7 @@ class DeliveryStop {
 
   Map<String, dynamic> toJson() => {
         'id': id,
+        'clientId': clientId,
         'address': address,
         'customerName': customerName,
         'phone': phone,
@@ -123,6 +189,7 @@ class DeliveryStop {
 
   factory DeliveryStop.fromJson(Map<String, dynamic> json) => DeliveryStop(
         id: json['id'] as String,
+        clientId: json['clientId'] as String? ?? '',
         address: json['address'] as String? ?? '',
         customerName: json['customerName'] as String? ?? '',
         phone: json['phone'] as String? ?? '',
@@ -164,6 +231,9 @@ class DeliveryRound {
     required this.totalDistanceKm,
     this.fuelCost = 0,
     this.extraExpense = 0,
+    this.clientId = '',
+    this.clientName = '',
+    this.clientNames = const {},
   });
 
   final String id;
@@ -172,6 +242,9 @@ class DeliveryRound {
   final double totalDistanceKm;
   double fuelCost;
   double extraExpense;
+  final String clientId;
+  final String clientName;
+  final Map<String, String> clientNames;
 
   int get totalCount => stops.length;
   int get deliveredCount =>
@@ -200,24 +273,97 @@ class DeliveryRound {
 
   double get netCashOnHand => cashCollected - totalExpenses;
 
+  /// Ordered list of distinct client IDs present in this round's stops.
+  List<String> get clientIdsInRound {
+    final seen = <String>{};
+    final result = <String>[];
+    for (final s in stops) {
+      if (seen.add(s.clientId)) {
+        result.add(s.clientId);
+      }
+    }
+    return result;
+  }
+
+  List<DeliveryStop> stopsForClient(String cid) =>
+      stops.where((s) => s.clientId == cid).toList();
+
+  bool hasClient(String cid) => stops.any((s) => s.clientId == cid);
+
+  int deliveredCountForClient(String cid) => stops
+      .where((s) => s.clientId == cid && s.status == StopStatus.delivered)
+      .length;
+
+  int failedCountForClient(String cid) => stops
+      .where((s) => s.clientId == cid && s.status == StopStatus.failed)
+      .length;
+
+  int deferredCountForClient(String cid) => stops
+      .where((s) => s.clientId == cid && s.status == StopStatus.deferred)
+      .length;
+
+  double cashCollectedForClient(String cid) => stops
+      .where((s) =>
+          s.clientId == cid &&
+          s.status == StopStatus.delivered &&
+          (s.paymentMethod == PaymentMethod.cash ||
+              (s.paymentMethod == PaymentMethod.none && s.codAmount > 0)))
+      .fold(0.0, (sum, s) => sum + s.codAmount);
+
+  double transferCollectedForClient(String cid) => stops
+      .where((s) =>
+          s.clientId == cid &&
+          s.status == StopStatus.delivered &&
+          s.paymentMethod == PaymentMethod.transfer)
+      .fold(0.0, (sum, s) => sum + s.codAmount);
+
+  double codCollectedForClient(String cid) =>
+      cashCollectedForClient(cid) + transferCollectedForClient(cid);
+
+  String resolveClientName(String cid, {Map<String, String>? fallbackNames}) {
+    if (cid.isEmpty) return 'ไม่ระบุเจ้า';
+    final fromSnapshot = clientNames[cid];
+    if (fromSnapshot != null && fromSnapshot.isNotEmpty) return fromSnapshot;
+    final fromFallback = fallbackNames?[cid];
+    if (fromFallback != null && fromFallback.isNotEmpty) return fromFallback;
+    if (cid == clientId && clientName.isNotEmpty) return clientName;
+    return 'ลูกค้า';
+  }
+
   Map<String, dynamic> toJson() => {
         'id': id,
         'finishedAt': finishedAt.toIso8601String(),
         'totalDistanceKm': totalDistanceKm,
         'fuelCost': fuelCost,
         'extraExpense': extraExpense,
+        'clientId': clientId,
+        'clientName': clientName,
+        'clientNames': clientNames,
         'stops': stops.map((s) => s.toJson()).toList(),
       };
 
-  factory DeliveryRound.fromJson(Map<String, dynamic> json) => DeliveryRound(
-        id: json['id'] as String,
-        finishedAt: DateTime.tryParse(json['finishedAt'] as String? ?? '') ??
-            DateTime.now(),
-        totalDistanceKm: (json['totalDistanceKm'] as num?)?.toDouble() ?? 0,
-        fuelCost: (json['fuelCost'] as num?)?.toDouble() ?? 0,
-        extraExpense: (json['extraExpense'] as num?)?.toDouble() ?? 0,
-        stops: (json['stops'] as List? ?? [])
-            .map((e) => DeliveryStop.fromJson(Map<String, dynamic>.from(e as Map)))
-            .toList(),
-      );
+  factory DeliveryRound.fromJson(Map<String, dynamic> json) {
+    final rawNames = json['clientNames'];
+    final namesMap = <String, String>{};
+    if (rawNames is Map) {
+      for (final e in rawNames.entries) {
+        namesMap[e.key.toString()] = e.value.toString();
+      }
+    }
+    return DeliveryRound(
+      id: json['id'] as String,
+      finishedAt: DateTime.tryParse(json['finishedAt'] as String? ?? '') ??
+          DateTime.now(),
+      totalDistanceKm: (json['totalDistanceKm'] as num?)?.toDouble() ?? 0,
+      fuelCost: (json['fuelCost'] as num?)?.toDouble() ?? 0,
+      extraExpense: (json['extraExpense'] as num?)?.toDouble() ?? 0,
+      clientId: json['clientId'] as String? ?? '',
+      clientName: json['clientName'] as String? ?? '',
+      clientNames: namesMap,
+      stops: (json['stops'] as List? ?? [])
+          .map(
+              (e) => DeliveryStop.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList(),
+    );
+  }
 }

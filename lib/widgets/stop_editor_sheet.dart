@@ -25,10 +25,14 @@ class StopEditorSheet extends StatefulWidget {
     super.key,
     this.initialStop,
     this.isEditing = false,
+    this.clients = const [],
+    this.defaultClientId = '',
   });
 
   final DeliveryStop? initialStop;
   final bool isEditing;
+  final List<DeliveryClient> clients;
+  final String defaultClientId;
 
   @override
   State<StopEditorSheet> createState() => _StopEditorSheetState();
@@ -44,6 +48,7 @@ class _StopEditorSheetState extends State<StopEditorSheet> {
   late final TextEditingController _lngCtrl;
   late final TextEditingController _noteCtrl;
 
+  late String _clientId;
   late StopStatus _status;
   late StopPriority _priority;
   String _photoPath = '';
@@ -67,6 +72,11 @@ class _StopEditorSheetState extends State<StopEditorSheet> {
       text: s?.lng != null ? s!.lng!.toStringAsFixed(6) : '',
     );
     _noteCtrl = TextEditingController(text: s?.note ?? '');
+    _clientId = s != null
+        ? (s.clientId.isNotEmpty || widget.isEditing
+            ? s.clientId
+            : widget.defaultClientId)
+        : widget.defaultClientId;
     _status = s?.status ?? StopStatus.pending;
     _priority = s?.priority ?? StopPriority.normal;
     _photoPath = s?.photoPath ?? '';
@@ -88,15 +98,20 @@ class _StopEditorSheetState extends State<StopEditorSheet> {
   DeliveryStop _buildCurrentDraft() {
     final lat = double.tryParse(_latCtrl.text.trim());
     final lng = double.tryParse(_lngCtrl.text.trim());
+    final orig = widget.initialStop;
     return DeliveryStop(
-      id: widget.initialStop?.id ??
-          'st_${DateTime.now().microsecondsSinceEpoch}',
+      id: orig?.id ?? 'st_${DateTime.now().microsecondsSinceEpoch}',
+      clientId: _clientId,
       customerName: _nameCtrl.text.trim(),
       address: _addrCtrl.text.trim().isNotEmpty
           ? _addrCtrl.text.trim()
           : _nameCtrl.text.trim(),
       phone: _phoneCtrl.text.trim(),
       codAmount: double.tryParse(_codCtrl.text.replaceAll(',', '').trim()) ?? 0,
+      paymentMethod: orig?.paymentMethod ?? PaymentMethod.none,
+      parcelCount: orig?.parcelCount ?? 1,
+      lockedOrder: orig?.lockedOrder ?? false,
+      hasCustomerInfo: orig?.hasCustomerInfo ?? false,
       note: _noteCtrl.text.trim(),
       lat: lat,
       lng: lng,
@@ -104,7 +119,7 @@ class _StopEditorSheetState extends State<StopEditorSheet> {
       priority: _priority,
       photoPath: _photoPath,
       completedAt: _status == StopStatus.delivered
-          ? (widget.initialStop?.completedAt ?? DateTime.now())
+          ? (orig?.completedAt ?? DateTime.now())
           : null,
     );
   }
@@ -348,11 +363,55 @@ class _StopEditorSheetState extends State<StopEditorSheet> {
               ),
             ),
 
+            if (widget.clients.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              const Text(
+                'ลูกค้า / เจ้าที่ใช้บริการส่งของ',
+                style: TextStyle(fontSize: 12, color: Colors.grey),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  ...widget.clients.map((c) {
+                    final selected = _clientId == c.id;
+                    final cColor = Color(c.colorValue);
+                    return ChoiceChip(
+                      avatar: Icon(
+                        Icons.circle,
+                        size: 11,
+                        color: cColor,
+                      ),
+                      label: Text(
+                        c.name,
+                        style: const TextStyle(fontSize: 12.5),
+                      ),
+                      selected: selected,
+                      selectedColor: cColor.withAlpha(48),
+                      side: selected
+                          ? BorderSide(color: cColor, width: 1.3)
+                          : null,
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (_) => setState(() => _clientId = c.id),
+                    );
+                  }),
+                  ChoiceChip(
+                    label:
+                        const Text('ไม่ระบุ', style: TextStyle(fontSize: 12.5)),
+                    selected: _clientId.isEmpty,
+                    visualDensity: VisualDensity.compact,
+                    onSelected: (_) => setState(() => _clientId = ''),
+                  ),
+                ],
+              ),
+            ],
+
             const SizedBox(height: 12),
             TextField(
               controller: _nameCtrl,
               decoration: const InputDecoration(
-                labelText: 'ชื่อลูกค้า / ชื่อจุดส่ง',
+                labelText: 'ชื่อผู้รับ / ชื่อจุดส่ง',
                 border: OutlineInputBorder(),
                 isDense: true,
               ),

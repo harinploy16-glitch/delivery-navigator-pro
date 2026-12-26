@@ -93,6 +93,73 @@ void main() {
       expect(round.totalExpenses, 100);
       expect(round.netCashOnHand, 200);
     });
+
+    test('serializes DeliveryClient and separates per-client COD/cash/transfer in DeliveryRound', () {
+      final client = DeliveryClient(
+        id: 'cl_1',
+        name: 'ปี่เก๋',
+        colorValue: DeliveryClient.presetColorValues[0],
+      );
+      final restoredClient = DeliveryClient.fromJson(client.toJson());
+      expect(restoredClient.id, 'cl_1');
+      expect(restoredClient.name, 'ปี่เก๋');
+      expect(restoredClient.colorValue, DeliveryClient.presetColorValues[0]);
+
+      final round = DeliveryRound(
+        id: 'rd_multi',
+        finishedAt: DateTime(2026, 12, 26, 12, 0),
+        totalDistanceKm: 18.4,
+        clientNames: {'cl_1': 'ปี่เก๋', 'cl_2': 'ปี่ส้ม'},
+        stops: [
+          DeliveryStop(
+            id: 's1',
+            clientId: 'cl_1',
+            address: 'A',
+            codAmount: 200,
+            paymentMethod: PaymentMethod.cash,
+            status: StopStatus.delivered,
+          ),
+          DeliveryStop(
+            id: 's2',
+            clientId: 'cl_1',
+            address: 'B',
+            codAmount: 150,
+            paymentMethod: PaymentMethod.transfer,
+            status: StopStatus.delivered,
+          ),
+          DeliveryStop(
+            id: 's3',
+            clientId: 'cl_2',
+            address: 'C',
+            codAmount: 400,
+            paymentMethod: PaymentMethod.cash,
+            status: StopStatus.delivered,
+          ),
+          DeliveryStop(
+            id: 's4',
+            clientId: 'cl_2',
+            address: 'D',
+            codAmount: 300,
+            status: StopStatus.failed,
+          ),
+        ],
+      );
+
+      final restoredRound = DeliveryRound.fromJson(round.toJson());
+      expect(restoredRound.clientIdsInRound, ['cl_1', 'cl_2']);
+      expect(restoredRound.hasClient('cl_1'), isTrue);
+      expect(restoredRound.hasClient('cl_2'), isTrue);
+      expect(restoredRound.deliveredCountForClient('cl_1'), 2);
+      expect(restoredRound.cashCollectedForClient('cl_1'), 200);
+      expect(restoredRound.transferCollectedForClient('cl_1'), 150);
+      expect(restoredRound.codCollectedForClient('cl_1'), 350);
+      expect(restoredRound.deliveredCountForClient('cl_2'), 1);
+      expect(restoredRound.failedCountForClient('cl_2'), 1);
+      expect(restoredRound.codCollectedForClient('cl_2'), 400);
+      expect(restoredRound.resolveClientName('cl_1'), 'ปี่เก๋');
+      expect(restoredRound.resolveClientName('cl_2'), 'ปี่ส้ม');
+      expect(restoredRound.resolveClientName(''), 'ไม่ระบุเจ้า');
+    });
   });
 
   group('LinkParser', () {
