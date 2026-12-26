@@ -344,11 +344,13 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
   }
 
   String _formatMoney(double v) {
-    final whole = v.round().toString();
-    return whole.replaceAllMapped(
-      RegExp(r'(\d)(?=(\d{3})+(?!\d))'),
-      (m) => '${m[1]},',
-    );
+    final whole = v.round();
+    final isNeg = whole < 0;
+    final digits = whole.abs().toString().replaceAllMapped(
+          RegExp(r'(\d)(?=(\d{3})+(?!\d))'),
+          (m) => '${m[1]},',
+        );
+    return isNeg ? '-$digits' : digits;
   }
 
   // ---------------------------------------------------------------------------
@@ -1413,11 +1415,28 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     final initialScoped = _clientScopedStops;
     if (initialScoped.isEmpty) return;
 
-    final fuelCtrl = TextEditingController();
-    final extraCtrl = TextEditingController();
+    var fuelText = '';
+    var extraText = '';
 
-    // Distinct clients that actually have stops in _stops
-    final presentClientIds = _stops.map((s) => s.clientId).toSet();
+    // Distinct clients that actually have stops in _stops (preserving order)
+    final presentClientIds = <String>[];
+    for (final s in _stops) {
+      if (!presentClientIds.contains(s.clientId)) {
+        presentClientIds.add(s.clientId);
+      }
+    }
+
+    // Pre-filled custom fee values per present client from client's default rate
+    final feeTexts = <String, String>{};
+    for (final cid in presentClientIds) {
+      final c = _clientById(cid);
+      final delCount = _stops
+          .where((s) => s.clientId == cid && s.status == StopStatus.delivered)
+          .length;
+      final autoFee = c != null ? c.calculateFee(delCount) : 0.0;
+      feeTexts[cid] = autoFee > 0 ? autoFee.round().toString() : '';
+    }
+
     final canPickScope =
         _activeClientId.isEmpty && presentClientIds.length > 1;
     var selectedScopeId = _activeClientId; // '' = all, or specific clientId
@@ -1429,6 +1448,9 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
           final targetStops = selectedScopeId.isEmpty
               ? _stops
               : _stops.where((s) => s.clientId == selectedScopeId).toList();
+          final targetClientIds = selectedScopeId.isEmpty
+              ? presentClientIds
+              : <String>[selectedScopeId];
           final delivered = targetStops
               .where((s) => s.status == StopStatus.delivered)
               .length;
@@ -1447,46 +1469,18 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
           final cod = cashTotal + transferTotal;
           final targetClient = _clientById(selectedScopeId);
 
-          // Per-client COD breakdown when closing all together
-          final breakdownRows = <Widget>[];
-          if (selectedScopeId.isEmpty && presentClientIds.length > 1) {
-            for (final cid in _stops.map((s) => s.clientId).toSet()) {
-              final c = _clientById(cid);
-              final cStops = _stops.where((s) => s.clientId == cid).toList();
-              final cDel = cStops
-                  .where((s) => s.status == StopStatus.delivered)
-                  .length;
-              final cCod = cStops
-                  .where((s) => s.status == StopStatus.delivered)
-                  .fold<double>(0, (sum, s) => sum + s.codAmount);
-              breakdownRows.add(
-                Padding(
-                  padding: const EdgeInsets.only(top: 4),
-                  child: Row(
-                    children: [
-                      Icon(
-                        Icons.circle,
-                        size: 10,
-                        color: c != null ? Color(c.colorValue) : Colors.grey,
-                      ),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          '${c?.name ?? 'ไม่ระบุเจ้า'} ($cDel/${cStops.length})',
-                          style: const TextStyle(fontSize: 13),
-                        ),
-                      ),
-                      Text(
-                        '฿${_formatMoney(cCod)}',
-                        style: const TextStyle(
-                            fontSize: 13, fontWeight: FontWeight.bold),
-                      ),
-                    ],
-                  ),
-                ),
-              );
-            }
+          var totalCustomFee = 0.0;
+          for (final cid in targetClientIds) {
+            final raw = (feeTexts[cid] ?? '').replaceAll(',', '').trim();
+            final parsed = double.tryParse(raw) ?? 0;
+            if (parsed > 0) totalCustomFee += parsed;
           }
+          final netToRemitTotal = cod - totalCustomFee;
+          final fuelPreview =
+              double.tryParse(fuelText.replaceAll(',', '').trim()) ?? 0;
+          final extraPreview =
+              double.tryParse(extraText.replaceAll(',', '').trim()) ?? 0;
+          final totalExpPreview = fuelPreview + extraPreview;
 
           return AlertDialog(
             title: Text(
@@ -1544,22 +1538,127 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                     '💰 รวม COD: ฿${_formatMoney(cod)}',
                     style: const TextStyle(fontWeight: FontWeight.w600),
                   ),
-                  if (breakdownRows.isNotEmpty) ...[
-                    const SizedBox(height: 8),
-                    const Divider(height: 12),
-                    const Text(
-                      'แยกยอดตามเจ้า:',
-                      style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.bold,
-                          color: Colors.grey),
+                  const SizedBox(height: 10),
+                  const Divider(height: 12),
+                  const Text(
+                    'ค่ารอบจัดส่ง (กำหนดเองได้ • หักออกจากยอดแต่ละเจ้า):',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.grey,
                     ),
-                    ...breakdownRows,
+                  ),
+                  const SizedBox(height: 8),
+                  ...targetClientIds.map((cid) {
+                    final c = _clientById(cid);
+                    final name = c?.name ?? 'ไม่ระบุเจ้า';
+                    final color =
+                        c != null ? Color(c.colorValue) : AppTheme.primaryPurple;
+                    final cStops =
+                        _stops.where((s) => s.clientId == cid).toList();
+                    final cDel = cStops
+                        .where((s) => s.status == StopStatus.delivered)
+                        .length;
+                    final cCod = cStops
+                        .where((s) => s.status == StopStatus.delivered)
+                        .fold<double>(0, (sum, s) => sum + s.codAmount);
+                    final cFee = double.tryParse(
+                            (feeTexts[cid] ?? '').replaceAll(',', '').trim()) ??
+                        0;
+                    final cleanFee = cFee > 0 ? cFee : 0.0;
+                    final cNet = cCod - cleanFee;
+                    final rateHint = c != null && c.feeRate > 0
+                        ? ' • ${c.feeLabel}'
+                        : '';
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          TextFormField(
+                            key: ValueKey('finish_fee_$cid'),
+                            initialValue: feeTexts[cid],
+                            keyboardType: TextInputType.number,
+                            onChanged: (v) =>
+                                setDialogState(() => feeTexts[cid] = v),
+                            decoration: InputDecoration(
+                              labelText:
+                                  'ค่ารอบ $name ($cDel/${cStops.length} จุด$rateHint)',
+                              hintText: 'กรอกค่ารอบ (บาท)',
+                              suffixText: '฿',
+                              prefixIcon: Icon(
+                                Icons.two_wheeler,
+                                size: 18,
+                                color: color,
+                              ),
+                              border: const OutlineInputBorder(),
+                              isDense: true,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            'COD ฿${_formatMoney(cCod)} - ค่ารอบ ฿${_formatMoney(cleanFee)} = คืนร้าน ฿${_formatMoney(cNet)}',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: cNet >= 0
+                                  ? AppTheme.primaryPurple
+                                  : AppTheme.urgentRose,
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+                  if (totalCustomFee > 0) ...[
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: AppTheme.primaryPurple.withAlpha(20),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: AppTheme.primaryPurple.withAlpha(65),
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '🛵 ค่ารอบรวม: ฿${_formatMoney(totalCustomFee)}',
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          Text(
+                            '🏦 ยอดสุทธิส่งคืนร้านรวม: ฿${_formatMoney(netToRemitTotal)}',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w800,
+                              color: netToRemitTotal >= 0
+                                  ? AppTheme.successEmerald
+                                  : AppTheme.urgentRose,
+                            ),
+                          ),
+                          if (totalExpPreview > 0)
+                            Text(
+                              '💼 รายได้สุทธิไรเดอร์ (ค่ารอบ-จ่าย): ฿${_formatMoney(totalCustomFee - totalExpPreview)}',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: AppTheme.primaryPurple,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 10),
                   ],
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: fuelCtrl,
+                  TextFormField(
+                    initialValue: fuelText,
                     keyboardType: TextInputType.number,
+                    onChanged: (v) => setDialogState(() => fuelText = v),
                     decoration: const InputDecoration(
                       labelText: 'ค่าน้ำมันรอบนี้ (บาท - ไม่บังคับ)',
                       border: OutlineInputBorder(),
@@ -1567,9 +1666,10 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                     ),
                   ),
                   const SizedBox(height: 8),
-                  TextField(
-                    controller: extraCtrl,
+                  TextFormField(
+                    initialValue: extraText,
                     keyboardType: TextInputType.number,
+                    onChanged: (v) => setDialogState(() => extraText = v),
                     decoration: const InputDecoration(
                       labelText: 'ค่าใช้จ่ายอื่น / ทางด่วน (บาท)',
                       border: OutlineInputBorder(),
@@ -1580,7 +1680,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                   Text(
                     targetClient != null
                         ? 'จะบันทึกและเคลียร์เฉพาะรายการของ "${targetClient.name}" (ออเดอร์ของเจ้าอื่นจะยังคงอยู่ครับ)'
-                        : 'รายการทั้งหมดจะถูกเก็บไว้ในแท็บ "ประวัติ & บัญชี COD" และสามารถแชร์สรุปยอดแยกเจ้าได้ครับ',
+                        : 'รายการทั้งหมดจะถูกเก็บไว้ในแท็บ "ประวัติ & บัญชี COD" และสามารถแชร์สรุปยอดหักค่ารอบแยกเจ้าได้ครับ',
                     style: const TextStyle(fontSize: 12, color: Colors.grey),
                   ),
                 ],
@@ -1604,12 +1704,24 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
         },
       ),
     );
-    final fuelCost = double.tryParse(fuelCtrl.text.replaceAll(',', '')) ?? 0;
-    final extraExpense =
-        double.tryParse(extraCtrl.text.replaceAll(',', '')) ?? 0;
-    fuelCtrl.dispose();
-    extraCtrl.dispose();
+
     if (chosenScope == null) return;
+
+    final fuelCost = double.tryParse(fuelText.replaceAll(',', '')) ?? 0;
+    final extraExpense = double.tryParse(extraText.replaceAll(',', '')) ?? 0;
+
+    final savedFees = <String, double>{};
+    var savedTotalFee = 0.0;
+    final scopeIds =
+        chosenScope.isEmpty ? presentClientIds : <String>[chosenScope];
+    for (final cid in scopeIds) {
+      final raw = (feeTexts[cid] ?? '').replaceAll(',', '').trim();
+      final v = double.tryParse(raw) ?? 0;
+      if (v > 0) {
+        savedFees[cid] = v;
+        savedTotalFee += v;
+      }
+    }
 
     final closingStops = chosenScope.isEmpty
         ? _stops.map((s) => s.copyWith()).toList()
@@ -1635,6 +1747,8 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
       totalDistanceKm: chosenScope == _activeClientId ? _totalDistKm : 0,
       fuelCost: fuelCost,
       extraExpense: extraExpense,
+      roundFee: savedTotalFee,
+      clientFees: savedFees,
       clientId: chosenScope,
       clientName: closingClient?.name ?? '',
       clientNames: nameSnapshot,
@@ -1716,10 +1830,14 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     String clientId, {
     bool compact = false,
     bool onDarkBg = false,
+    bool showFeeRate = false,
   }) {
     final client = _clientById(clientId);
     final color = client != null ? Color(client.colorValue) : Colors.grey;
-    final label = client?.name ?? 'ไม่ระบุเจ้า';
+    final baseName = client?.name ?? 'ไม่ระบุเจ้า';
+    final label = showFeeRate && client != null && client.feeRate > 0
+        ? '$baseName (${client.feeLabel})'
+        : baseName;
     return Container(
       padding: EdgeInsets.symmetric(
         horizontal: compact ? 6 : 8,
@@ -1978,6 +2096,17 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
               });
               _persist();
               _toast('อัปเดตค่าน้ำมัน/ค่าใช้จ่ายแล้ว');
+            },
+            onUpdateFees: (roundId, clientFees, roundFee) {
+              setState(() {
+                final idx = _history.indexWhere((r) => r.id == roundId);
+                if (idx != -1) {
+                  _history[idx].clientFees = clientFees;
+                  _history[idx].roundFee = roundFee;
+                }
+              });
+              _persist();
+              _toast('อัปเดตค่ารอบเรียบร้อยแล้ว');
             },
             onDeleteRound: (id) {
               setState(() => _history.removeWhere((r) => r.id == id));
@@ -2624,6 +2753,57 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                             ],
                           ),
 
+                          // Live delivery fee & net-to-remit strip for active client
+                          if (activeClient != null &&
+                              activeClient.feeRate > 0) ...[
+                            const SizedBox(height: 8),
+                            Builder(
+                              builder: (_) {
+                                final liveFee =
+                                    activeClient.calculateFee(_deliveredCount);
+                                final netRemit = _codCollected - liveFee;
+                                final cColor = Color(activeClient.colorValue);
+                                return Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 10, vertical: 7),
+                                  decoration: BoxDecoration(
+                                    color: cColor.withAlpha(22),
+                                    borderRadius: BorderRadius.circular(12),
+                                    border:
+                                        Border.all(color: cColor.withAlpha(90)),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Icon(Icons.two_wheeler,
+                                          size: 15, color: cColor),
+                                      const SizedBox(width: 6),
+                                      Expanded(
+                                        child: Text(
+                                          'ค่ารอบ (${activeClient.feeLabel}): ฿${_formatMoney(liveFee)}',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w700,
+                                            color: cColor,
+                                          ),
+                                        ),
+                                      ),
+                                      Text(
+                                        'คืนร้าน ฿${_formatMoney(netRemit)}',
+                                        style: TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w800,
+                                          color: netRemit >= 0
+                                              ? AppTheme.successEmerald
+                                              : AppTheme.urgentRose,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                              },
+                            ),
+                          ],
+
                           // Per-client COD quick breakdown when viewing All Clients
                           if (showPerClientBreakdown) ...[
                             const SizedBox(height: 8),
@@ -2647,6 +2827,8 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                                             s.status == StopStatus.delivered)
                                         .fold<double>(
                                             0, (sum, s) => sum + s.codAmount);
+                                    final cFee = c.calculateFee(cDel);
+                                    final cNet = cCod - cFee;
                                     final cColor = Color(c.colorValue);
                                     return Padding(
                                       padding: const EdgeInsets.only(right: 6),
@@ -2676,7 +2858,9 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                                               ),
                                               const SizedBox(width: 5),
                                               Text(
-                                                '${c.name}: $cDel/${cStops.length} • ฿${_formatMoney(cCod)}',
+                                                cFee > 0
+                                                    ? '${c.name}: $cDel/${cStops.length} • ฿${_formatMoney(cCod)} - ค่ารอบ ฿${_formatMoney(cFee)} = คืน ฿${_formatMoney(cNet)}'
+                                                    : '${c.name}: $cDel/${cStops.length} • ฿${_formatMoney(cCod)}',
                                                 style: TextStyle(
                                                   fontSize: 11.5,
                                                   fontWeight: FontWeight.w700,
@@ -3376,7 +3560,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                   ),
                   const SizedBox(height: 8),
                   const Text(
-                    'ตั้งชื่อและสีประจำแต่ละเจ้า เพื่อแยกหมุด วางชุดออเดอร์ และสรุปยอด COD แยกกันได้ง่าย',
+                    'ตั้งชื่อ สี และค่ารอบประจำแต่ละเจ้า (บาท/จุด หรือ เหมา/รอบ) เพื่อแยกหมุด วางชุดออเดอร์ และหักค่ารอบออกจากยอด COD แยกกันได้ง่าย',
                     style: TextStyle(fontSize: 12.5, color: Colors.grey),
                   ),
                   const SizedBox(height: 10),
@@ -3384,14 +3568,14 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                     spacing: 6,
                     runSpacing: 6,
                     children: _clients
-                        .map((c) => _buildClientBadge(c.id))
+                        .map((c) => _buildClientBadge(c.id, showFeeRate: true))
                         .toList(),
                   ),
                   const SizedBox(height: 10),
                   FilledButton.tonalIcon(
                     onPressed: _openClientManager,
                     icon: const Icon(Icons.edit_note, size: 18),
-                    label: const Text('จัดการ / เพิ่ม / แก้ไขชื่อเจ้า'),
+                    label: const Text('จัดการ / เพิ่ม / ตั้งค่ารอบแต่ละเจ้า'),
                   ),
                 ],
               ),

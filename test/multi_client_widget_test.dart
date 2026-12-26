@@ -69,7 +69,7 @@ void main() {
     expect(result!['s_b2']!.codAmount, 250);
   });
 
-  testWidgets('ClientManagerSheet adds a new client and notifies parent',
+  testWidgets('ClientManagerSheet adds a new client with custom fee and notifies parent',
       (tester) async {
     var updated = DeliveryClient.defaultClients();
 
@@ -88,13 +88,19 @@ void main() {
     expect(find.text('ลูกค้าเจ้าที่ 1'), findsOneWidget);
     expect(find.text('ลูกค้าเจ้าที่ 2'), findsOneWidget);
 
-    await tester.enterText(find.byType(TextField), 'ปี่นุ้ย');
+    await tester.enterText(find.byKey(const Key('client_name_field')), 'ปี่นุ้ย');
+    await tester.tap(find.text('เหมา/รอบ'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('client_fee_field')), '250');
     await tester.tap(find.text('เพิ่ม'));
     await tester.pumpAndSettle();
 
     expect(updated.length, 3);
     expect(updated.last.name, 'ปี่นุ้ย');
+    expect(updated.last.feeType, ClientFeeType.flatRound);
+    expect(updated.last.feeRate, 250);
     expect(find.text('ปี่นุ้ย'), findsOneWidget);
+    expect(find.textContaining('เหมา ฿250/รอบ'), findsOneWidget);
   });
 
   testWidgets('StopEditorSheet assigns selected client and preserves v4.2 fields',
@@ -160,7 +166,7 @@ void main() {
     expect(result!.stop!.paymentMethod, PaymentMethod.transfer);
   });
 
-  testWidgets('HistoryTab filters rounds and COD totals by selected client',
+  testWidgets('HistoryTab filters rounds, deducts custom fees per client, and updates fees',
       (tester) async {
     final clients = [
       DeliveryClient(id: 'c1', name: 'ปี่เก๋', colorValue: 0xFF0284C7),
@@ -171,6 +177,7 @@ void main() {
         id: 'rd1',
         finishedAt: DateTime(2026, 12, 26, 14, 0),
         totalDistanceKm: 10.2,
+        clientFees: {'c1': 60, 'c2': 100},
         clientNames: {'c1': 'ปี่เก๋', 'c2': 'ปี่ส้ม'},
         stops: [
           DeliveryStop(
@@ -193,6 +200,9 @@ void main() {
       ),
     ];
 
+    Map<String, double>? savedFees;
+    double? savedTotal;
+
     await tester.pumpWidget(
       MaterialApp(
         home: HistoryTab(
@@ -200,27 +210,59 @@ void main() {
           clients: clients,
           onReopenUnfinished: (_) {},
           onUpdateExpenses: (_, __, ___) {},
+          onUpdateFees: (_, fees, total) {
+            savedFees = fees;
+            savedTotal = total;
+          },
           onDeleteRound: (_) {},
           onClearAll: () {},
         ),
       ),
     );
 
-    // Combined total = 1,000
+    // Combined COD = 1,000, total fee = 160, net to remit = 840
     expect(find.text('฿1,000'), findsWidgets);
+    expect(find.text('฿160'), findsWidgets);
+    expect(find.text('฿840'), findsWidgets);
 
-    // Tap filter chip for c1 (ปี่เก๋)
+    // Tap filter chip for c1 (ปี่เก๋): COD 300 - fee 60 = 240
     await tester.tap(find.text('ปี่เก๋ (1)'));
     await tester.pumpAndSettle();
 
     expect(find.text('ยอด COD สะสม (ปี่เก๋)'), findsOneWidget);
     expect(find.text('฿300'), findsWidgets);
+    expect(find.text('฿60'), findsWidgets);
+    expect(find.text('฿240'), findsWidgets);
 
-    // Tap filter chip for c2 (ปี่ส้ม)
+    // Tap filter chip for c2 (ปี่ส้ม): COD 700 - fee 100 = 600
     await tester.tap(find.text('ปี่ส้ม (1)'));
     await tester.pumpAndSettle();
 
     expect(find.text('ยอด COD สะสม (ปี่ส้ม)'), findsOneWidget);
     expect(find.text('฿700'), findsWidgets);
+    expect(find.text('฿100'), findsWidgets);
+    expect(find.text('฿600'), findsWidgets);
+
+    // Expand round and edit custom fees via dialog
+    await tester.tap(find.text('รวมทุกเจ้า (1)'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(ExpansionTile));
+    await tester.pumpAndSettle();
+
+    final feeBtn = find.text('ค่ารอบ');
+    await tester.ensureVisible(feeBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(feeBtn);
+    await tester.pumpAndSettle();
+
+    // Update first client fee from 60 -> 80
+    final fields = find.byType(TextField);
+    await tester.enterText(fields.first, '80');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('บันทึกค่ารอบ'));
+    await tester.pumpAndSettle();
+
+    expect(savedFees, {'c1': 80.0, 'c2': 100.0});
+    expect(savedTotal, 180.0);
   });
 }

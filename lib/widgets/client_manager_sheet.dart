@@ -21,6 +21,8 @@ class ClientManagerSheet extends StatefulWidget {
 class _ClientManagerSheetState extends State<ClientManagerSheet> {
   late List<DeliveryClient> _clients;
   final _newNameCtrl = TextEditingController();
+  final _newFeeCtrl = TextEditingController();
+  ClientFeeType _newFeeType = ClientFeeType.perStop;
   int _newColorValue = DeliveryClient.presetColorValues[2];
 
   @override
@@ -33,6 +35,7 @@ class _ClientManagerSheetState extends State<ClientManagerSheet> {
   @override
   void dispose() {
     _newNameCtrl.dispose();
+    _newFeeCtrl.dispose();
     super.dispose();
   }
 
@@ -58,75 +61,123 @@ class _ClientManagerSheetState extends State<ClientManagerSheet> {
       );
       return;
     }
+    final feeRate =
+        double.tryParse(_newFeeCtrl.text.replaceAll(',', '').trim()) ?? 0;
     setState(() {
       _clients.add(
         DeliveryClient(
           id: 'cl_${DateTime.now().microsecondsSinceEpoch}',
           name: name,
           colorValue: _newColorValue,
+          feeType: _newFeeType,
+          feeRate: feeRate > 0 ? feeRate : 0,
         ),
       );
       _newNameCtrl.clear();
+      _newFeeCtrl.clear();
       _pickNextUnusedColor();
     });
     _notifyParent();
   }
 
   Future<void> _editClient(DeliveryClient client) async {
-    final ctrl = TextEditingController(text: client.name);
+    var nameText = client.name;
+    var feeText = client.feeRate > 0 ? client.feeRate.round().toString() : '';
     var selectedColor = client.colorValue;
+    var selectedFeeType = client.feeType;
 
     final saved = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
           title: const Text('แก้ไขข้อมูลลูกค้า / เจ้า'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              TextField(
-                controller: ctrl,
-                autofocus: true,
-                decoration: const InputDecoration(
-                  labelText: 'ชื่อลูกค้า / ร้านค้า',
-                  border: OutlineInputBorder(),
-                  isDense: true,
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                TextFormField(
+                  initialValue: nameText,
+                  autofocus: true,
+                  onChanged: (v) => nameText = v,
+                  decoration: const InputDecoration(
+                    labelText: 'ชื่อลูกค้า / ร้านค้า',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 12),
-              const Text(
-                'สีหมุดและป้ายกำกับ',
-                style: TextStyle(fontSize: 12, color: Colors.grey),
-              ),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: DeliveryClient.presetColorValues.map((cv) {
-                  final active = cv == selectedColor;
-                  return GestureDetector(
-                    onTap: () => setDialogState(() => selectedColor = cv),
-                    child: Container(
-                      width: 30,
-                      height: 30,
-                      decoration: BoxDecoration(
-                        color: Color(cv),
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                          color: active ? Colors.black87 : Colors.white,
-                          width: active ? 3 : 1.5,
-                        ),
-                      ),
-                      child: active
-                          ? const Icon(Icons.check,
-                              size: 16, color: Colors.white)
-                          : null,
+                const SizedBox(height: 12),
+                const Text(
+                  'ค่ารอบประจำเจ้านี้ (หักออกจากยอด COD หลังส่งเสร็จ)',
+                  style: TextStyle(fontSize: 12, color: Colors.grey),
+                ),
+                const SizedBox(height: 6),
+                SegmentedButton<ClientFeeType>(
+                  segments: const [
+                    ButtonSegment(
+                      value: ClientFeeType.perStop,
+                      label: Text('บาท/จุด'),
                     ),
-                  );
-                }).toList(),
-              ),
-            ],
+                    ButtonSegment(
+                      value: ClientFeeType.flatRound,
+                      label: Text('เหมา/รอบ'),
+                    ),
+                  ],
+                  selected: {selectedFeeType},
+                  onSelectionChanged: (v) =>
+                      setDialogState(() => selectedFeeType = v.first),
+                ),
+                const SizedBox(height: 8),
+                TextFormField(
+                  initialValue: feeText,
+                  keyboardType: TextInputType.number,
+                  onChanged: (v) => feeText = v,
+                  decoration: InputDecoration(
+                    labelText: selectedFeeType == ClientFeeType.perStop
+                        ? 'ค่าส่งต่อจุดที่ส่งสำเร็จ (บาท)'
+                        : 'ค่ารอบแบบเหมาต่อรอบ (บาท)',
+                    hintText: selectedFeeType == ClientFeeType.perStop
+                        ? 'เช่น 20'
+                        : 'เช่น 300',
+                    prefixIcon: const Icon(Icons.two_wheeler, size: 18),
+                    border: const OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                const Text(
+                  'สีหมุดและป้ายกำกับ',
+                  style: TextStyle(fontSize: 12, color: Colors.grey),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: DeliveryClient.presetColorValues.map((cv) {
+                    final active = cv == selectedColor;
+                    return GestureDetector(
+                      onTap: () => setDialogState(() => selectedColor = cv),
+                      child: Container(
+                        width: 30,
+                        height: 30,
+                        decoration: BoxDecoration(
+                          color: Color(cv),
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: active ? Colors.black87 : Colors.white,
+                            width: active ? 3 : 1.5,
+                          ),
+                        ),
+                        child: active
+                            ? const Icon(Icons.check,
+                                size: 16, color: Colors.white)
+                            : null,
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ],
+            ),
           ),
           actions: [
             TextButton(
@@ -135,7 +186,7 @@ class _ClientManagerSheetState extends State<ClientManagerSheet> {
             ),
             FilledButton(
               onPressed: () {
-                if (ctrl.text.trim().isEmpty) return;
+                if (nameText.trim().isEmpty) return;
                 Navigator.pop(ctx, true);
               },
               child: const Text('บันทึก'),
@@ -146,13 +197,16 @@ class _ClientManagerSheetState extends State<ClientManagerSheet> {
     );
 
     if (saved == true && mounted) {
+      final parsedFee =
+          double.tryParse(feeText.replaceAll(',', '').trim()) ?? 0;
       setState(() {
-        client.name = ctrl.text.trim();
+        client.name = nameText.trim();
         client.colorValue = selectedColor;
+        client.feeType = selectedFeeType;
+        client.feeRate = parsedFee > 0 ? parsedFee : 0;
       });
       _notifyParent();
     }
-    ctrl.dispose();
   }
 
   Future<void> _deleteClient(DeliveryClient client) async {
@@ -197,7 +251,7 @@ class _ClientManagerSheetState extends State<ClientManagerSheet> {
       padding: EdgeInsets.fromLTRB(16, 8, 16, bottomInset + 16),
       child: ConstrainedBox(
         constraints: BoxConstraints(
-          maxHeight: MediaQuery.of(context).size.height * 0.85,
+          maxHeight: MediaQuery.of(context).size.height * 0.88,
         ),
         child: SingleChildScrollView(
           child: Column(
@@ -234,7 +288,7 @@ class _ClientManagerSheetState extends State<ClientManagerSheet> {
               ),
               const SizedBox(height: 6),
               const Text(
-                'ตั้งชื่อและสีแยกแต่ละเจ้า เพื่อให้ดูหมุดบนแผนที่ วางชุดออเดอร์ และสรุปยอด COD แยกกันได้ชัดเจนครับ',
+                'ตั้งชื่อ สี และค่ารอบประจำแต่ละเจ้า เพื่อให้ดูหมุด วางชุดออเดอร์ และหักค่ารอบออกจากยอด COD แยกกันได้ชัดเจนครับ',
                 style: TextStyle(fontSize: 12.5, color: Colors.grey),
               ),
               const SizedBox(height: 12),
@@ -251,7 +305,7 @@ class _ClientManagerSheetState extends State<ClientManagerSheet> {
                 )
               else
                 ConstrainedBox(
-                  constraints: const BoxConstraints(maxHeight: 260),
+                  constraints: const BoxConstraints(maxHeight: 240),
                   child: ListView.separated(
                     shrinkWrap: true,
                     itemCount: _clients.length,
@@ -275,12 +329,15 @@ class _ClientManagerSheetState extends State<ClientManagerSheet> {
                           c.name,
                           style: const TextStyle(fontWeight: FontWeight.w700),
                         ),
-                        subtitle: Text('รอบปัจจุบัน $count จุด'),
+                        subtitle: Text(
+                          'รอบปัจจุบัน $count จุด • ${c.feeLabel}',
+                          style: const TextStyle(fontSize: 12.5),
+                        ),
                         trailing: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             IconButton(
-                              tooltip: 'แก้ไขชื่อ/สี',
+                              tooltip: 'แก้ไขชื่อ/สี/ค่ารอบ',
                               icon: const Icon(Icons.edit_outlined, size: 20),
                               onPressed: () => _editClient(c),
                             ),
@@ -324,11 +381,11 @@ class _ClientManagerSheetState extends State<ClientManagerSheet> {
                       children: [
                         Expanded(
                           child: TextField(
+                            key: const Key('client_name_field'),
                             controller: _newNameCtrl,
-                            textInputAction: TextInputAction.done,
-                            onSubmitted: (_) => _addClient(),
+                            textInputAction: TextInputAction.next,
                             decoration: const InputDecoration(
-                              hintText: 'เช่น ร้านกุ้งสด, ร้านเจ๊บี...',
+                              hintText: 'เช่น ร้านกุ้งสด, ปี่นุ้ย...',
                               border: OutlineInputBorder(),
                               isDense: true,
                               filled: true,
@@ -344,6 +401,53 @@ class _ClientManagerSheetState extends State<ClientManagerSheet> {
                           onPressed: _addClient,
                           icon: const Icon(Icons.add, size: 18),
                           label: const Text('เพิ่ม'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          flex: 5,
+                          child: SegmentedButton<ClientFeeType>(
+                            style: SegmentedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              textStyle: const TextStyle(fontSize: 12),
+                            ),
+                            segments: const [
+                              ButtonSegment(
+                                value: ClientFeeType.perStop,
+                                label: Text('บาท/จุด'),
+                              ),
+                              ButtonSegment(
+                                value: ClientFeeType.flatRound,
+                                label: Text('เหมา/รอบ'),
+                              ),
+                            ],
+                            selected: {_newFeeType},
+                            onSelectionChanged: (v) =>
+                                setState(() => _newFeeType = v.first),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          flex: 4,
+                          child: TextField(
+                            key: const Key('client_fee_field'),
+                            controller: _newFeeCtrl,
+                            keyboardType: TextInputType.number,
+                            textInputAction: TextInputAction.done,
+                            onSubmitted: (_) => _addClient(),
+                            decoration: InputDecoration(
+                              hintText: _newFeeType == ClientFeeType.perStop
+                                  ? 'ค่ารอบ/จุด'
+                                  : 'เหมา/รอบ',
+                              suffixText: '฿',
+                              border: const OutlineInputBorder(),
+                              isDense: true,
+                              filled: true,
+                            ),
+                          ),
                         ),
                       ],
                     ),

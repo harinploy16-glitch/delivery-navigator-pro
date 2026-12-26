@@ -12,6 +12,7 @@ class HistoryTab extends StatefulWidget {
     required this.clients,
     required this.onReopenUnfinished,
     required this.onUpdateExpenses,
+    required this.onUpdateFees,
     required this.onDeleteRound,
     required this.onClearAll,
   });
@@ -21,6 +22,11 @@ class HistoryTab extends StatefulWidget {
   final void Function(List<DeliveryStop> unfinishedStops) onReopenUnfinished;
   final void Function(String roundId, double fuelCost, double extraExpense)
       onUpdateExpenses;
+  final void Function(
+    String roundId,
+    Map<String, double> clientFees,
+    double roundFee,
+  ) onUpdateFees;
   final void Function(String roundId) onDeleteRound;
   final VoidCallback onClearAll;
 
@@ -116,6 +122,10 @@ class _HistoryTabState extends State<HistoryTab> {
         ? round.transferCollectedForClient(filterClientId)
         : round.transferCollected;
     final cod = cash + transfer;
+    final fee = filterClientId != null
+        ? round.feeForClient(filterClientId)
+        : round.totalRoundFee;
+    final netToRemit = cod - fee;
 
     final distinctIds = scopedStops.map((s) => s.clientId).toSet();
     final isMixed = filterClientId == null && distinctIds.length > 1;
@@ -138,9 +148,18 @@ class _HistoryTabState extends State<HistoryTab> {
       '💵 เงินสดที่เก็บได้: ฿${_formatMoney(cash)}',
       '📱 เงินโอน: ฿${_formatMoney(transfer)}',
       '💰 รวมยอด COD: ฿${_formatMoney(cod)}',
+      if (fee > 0) ...[
+        '🛵 หักค่ารอบจัดส่ง: -฿${_formatMoney(fee)}',
+        netToRemit >= 0
+            ? '🏦 ยอดสุทธิส่งคืนร้าน (หลังหักค่ารอบ): ฿${_formatMoney(netToRemit)}'
+            : '🏦 ยอดสุทธิส่งคืนร้าน (หลังหักค่ารอบ): ฿${_formatMoney(netToRemit)} (ร้านค้างจ่ายค่ารอบ ฿${_formatMoney(-netToRemit)})',
+      ],
       if (includeRoundExpenses && round.totalExpenses > 0) ...[
         '⛽ ค่าน้ำมัน/ค่าใช้จ่าย: -฿${_formatMoney(round.totalExpenses)}',
-        '🧾 เงินสดสุทธิในมือ: ฿${_formatMoney(cash - round.totalExpenses)}',
+        if (fee > 0)
+          '💼 รายได้สุทธิไรเดอร์ (ค่ารอบ - ค่าใช้จ่าย): ฿${_formatMoney(fee - round.totalExpenses)}'
+        else
+          '🧾 เงินสดสุทธิในมือ: ฿${_formatMoney(cash - round.totalExpenses)}',
       ],
       if (filterClientId == null && round.totalDistanceKm > 0)
         '🛣️ ระยะทางรวม: ${round.totalDistanceKm.toStringAsFixed(1)} กม.',
@@ -155,8 +174,13 @@ class _HistoryTabState extends State<HistoryTab> {
         final cCash = round.cashCollectedForClient(cid);
         final cTrans = round.transferCollectedForClient(cid);
         final cCod = cCash + cTrans;
+        final cFee = round.feeForClient(cid);
+        final cNet = cCod - cFee;
+        final feeStr = cFee > 0
+            ? ' • หักค่ารอบ -฿${_formatMoney(cFee)} = คืนร้าน ฿${_formatMoney(cNet)}'
+            : '';
         lines.add(
-          '• $name: ส่งแล้ว $cDel/${cStops.length} จุด • สด ฿${_formatMoney(cCash)} | โอน ฿${_formatMoney(cTrans)} (รวม ฿${_formatMoney(cCod)})',
+          '• $name: ส่งแล้ว $cDel/${cStops.length} จุด • สด ฿${_formatMoney(cCash)} | โอน ฿${_formatMoney(cTrans)} (รวม ฿${_formatMoney(cCod)})$feeStr',
         );
       }
     }
@@ -172,9 +196,8 @@ class _HistoryTabState extends State<HistoryTab> {
       };
       final tag = isMixed ? '[${_resolveClientName(s.clientId, round)}] ' : '';
       final payLabel = s.paymentMethod == PaymentMethod.transfer ? 'โอน' : 'สด';
-      final codText = s.codAmount > 0
-          ? ' ($payLabel ฿${_formatMoney(s.codAmount)})'
-          : '';
+      final codText =
+          s.codAmount > 0 ? ' ($payLabel ฿${_formatMoney(s.codAmount)})' : '';
       lines.add('${i + 1}. $icon $tag${s.displayTitle}$codText');
     }
     return lines.join('\n');
@@ -219,6 +242,32 @@ class _HistoryTabState extends State<HistoryTab> {
         esc(s.note),
       ].join(','));
     }
+
+    // Append fee & net remittance summary rows
+    final cids = filterClientId != null
+        ? [filterClientId]
+        : round.clientIdsInRound;
+    final hasAnyFee = cids.any((cid) => round.feeForClient(cid) > 0);
+    if (hasAnyFee) {
+      for (final cid in cids) {
+        final cFee = round.feeForClient(cid);
+        final cCod = round.codCollectedForClient(cid);
+        final cNet = cCod - cFee;
+        buf.writeln([
+          'สรุป',
+          esc(_resolveClientName(cid, round)),
+          'หักค่ารอบ',
+          '',
+          '',
+          'COD ${cCod.toStringAsFixed(0)}',
+          'ค่ารอบ -${cFee.toStringAsFixed(0)}',
+          cNet.toStringAsFixed(0),
+          '',
+          'ยอดสุทธิส่งคืนร้าน',
+        ].join(','));
+      }
+    }
+
     return buf.toString();
   }
 
@@ -253,6 +302,8 @@ class _HistoryTabState extends State<HistoryTab> {
               final cash = round.cashCollectedForClient(cid);
               final transfer = round.transferCollectedForClient(cid);
               final cod = cash + transfer;
+              final fee = round.feeForClient(cid);
+              final net = cod - fee;
               return ListTile(
                 leading: CircleAvatar(
                   radius: 15,
@@ -265,15 +316,30 @@ class _HistoryTabState extends State<HistoryTab> {
                   style: const TextStyle(fontWeight: FontWeight.bold),
                 ),
                 subtitle: Text(
-                  'ส่งแล้ว $delivered/$count จุด • สด ฿${_formatMoney(cash)} | โอน ฿${_formatMoney(transfer)}',
+                  fee > 0
+                      ? 'ส่งแล้ว $delivered/$count จุด • COD ฿${_formatMoney(cod)} - ค่ารอบ ฿${_formatMoney(fee)}'
+                      : 'ส่งแล้ว $delivered/$count จุด • สด ฿${_formatMoney(cash)} | โอน ฿${_formatMoney(transfer)}',
                 ),
-                trailing: Text(
-                  '฿${_formatMoney(cod)}',
-                  style: TextStyle(
-                    fontWeight: FontWeight.w800,
-                    color: Colors.amber.shade800,
-                    fontSize: 15,
-                  ),
+                trailing: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Text(
+                      '฿${_formatMoney(fee > 0 ? net : cod)}',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w800,
+                        color: fee > 0
+                            ? AppTheme.successEmerald
+                            : Colors.amber.shade800,
+                        fontSize: 15,
+                      ),
+                    ),
+                    if (fee > 0)
+                      const Text(
+                        'คืนร้าน',
+                        style: TextStyle(fontSize: 10, color: Colors.grey),
+                      ),
+                  ],
                 ),
                 onTap: () => Navigator.pop(ctx, cid),
               );
@@ -286,16 +352,141 @@ class _HistoryTabState extends State<HistoryTab> {
     await _shareSummary(round, filterClientId: chosen);
   }
 
+  Future<void> _editFeesDialog(
+    BuildContext context,
+    DeliveryRound round,
+  ) async {
+    final cids = round.clientIdsInRound.isNotEmpty
+        ? round.clientIdsInRound
+        : <String>[''];
+    final feeTexts = <String, String>{
+      for (final cid in cids)
+        cid: round.feeForClient(cid) > 0
+            ? round.feeForClient(cid).toStringAsFixed(0)
+            : '',
+    };
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          var totalFee = 0.0;
+          for (final cid in cids) {
+            final v =
+                double.tryParse((feeTexts[cid] ?? '').replaceAll(',', '')) ?? 0;
+            if (v > 0) totalFee += v;
+          }
+          final totalNet = round.codCollected - totalFee;
+
+          return AlertDialog(
+            title: const Text('กำหนด / แก้ไขค่ารอบ'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'กรอกค่ารอบของแต่ละเจ้า ระบบจะหักออกจากยอด COD ของเจ้านั้นให้อัตโนมัติครับ',
+                    style: TextStyle(fontSize: 12, color: Colors.grey),
+                  ),
+                  const SizedBox(height: 10),
+                  ...cids.map((cid) {
+                    final name = _resolveClientName(cid, round);
+                    final cCod = round.codCollectedForClient(cid);
+                    final cDel = round.deliveredCountForClient(cid);
+                    final cFee = double.tryParse(
+                            (feeTexts[cid] ?? '').replaceAll(',', '')) ??
+                        0;
+                    final cleanFee = cFee > 0 ? cFee : 0.0;
+                    final cNet = cCod - cleanFee;
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          TextFormField(
+                            key: ValueKey('hist_fee_$cid'),
+                            initialValue: feeTexts[cid],
+                            keyboardType: TextInputType.number,
+                            onChanged: (v) =>
+                                setDialogState(() => feeTexts[cid] = v),
+                            decoration: InputDecoration(
+                              labelText: 'ค่ารอบ $name ($cDel จุดสำเร็จ)',
+                              suffixText: 'บาท',
+                              prefixIcon: Icon(
+                                Icons.two_wheeler,
+                                size: 18,
+                                color: _clientColor(cid),
+                              ),
+                              border: const OutlineInputBorder(),
+                              isDense: true,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            'COD ฿${_formatMoney(cCod)} - ค่ารอบ ฿${_formatMoney(cleanFee)} = คืนร้าน ฿${_formatMoney(cNet)}',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: cNet >= 0
+                                  ? AppTheme.primaryPurple
+                                  : AppTheme.urgentRose,
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+                  const Divider(height: 14),
+                  Text(
+                    'รวมค่ารอบ: ฿${_formatMoney(totalFee)}\n'
+                    'ยอดสุทธิส่งคืนร้านรวม: ฿${_formatMoney(totalNet)}',
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('ยกเลิก'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('บันทึกค่ารอบ'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+
+    if (ok == true) {
+      final updatedFees = <String, double>{};
+      var sum = 0.0;
+      for (final cid in cids) {
+        final v =
+            double.tryParse((feeTexts[cid] ?? '').replaceAll(',', '')) ?? 0;
+        final clean = v > 0 ? v : 0.0;
+        if (clean > 0) {
+          updatedFees[cid] = clean;
+          sum += clean;
+        }
+      }
+      widget.onUpdateFees(round.id, updatedFees, sum);
+    }
+  }
+
   Future<void> _editExpensesDialog(
     BuildContext context,
     DeliveryRound round,
   ) async {
-    final fuelCtrl = TextEditingController(
-      text: round.fuelCost > 0 ? round.fuelCost.toStringAsFixed(0) : '',
-    );
-    final extraCtrl = TextEditingController(
-      text: round.extraExpense > 0 ? round.extraExpense.toStringAsFixed(0) : '',
-    );
+    var fuelText = round.fuelCost > 0 ? round.fuelCost.toStringAsFixed(0) : '';
+    var extraText =
+        round.extraExpense > 0 ? round.extraExpense.toStringAsFixed(0) : '';
 
     final ok = await showDialog<bool>(
       context: context,
@@ -304,9 +495,10 @@ class _HistoryTabState extends State<HistoryTab> {
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            TextField(
-              controller: fuelCtrl,
+            TextFormField(
+              initialValue: fuelText,
               keyboardType: TextInputType.number,
+              onChanged: (v) => fuelText = v,
               decoration: const InputDecoration(
                 labelText: 'ค่าน้ำมัน (บาท)',
                 border: OutlineInputBorder(),
@@ -314,9 +506,10 @@ class _HistoryTabState extends State<HistoryTab> {
               ),
             ),
             const SizedBox(height: 8),
-            TextField(
-              controller: extraCtrl,
+            TextFormField(
+              initialValue: extraText,
               keyboardType: TextInputType.number,
+              onChanged: (v) => extraText = v,
               decoration: const InputDecoration(
                 labelText: 'ค่าใช้จ่ายอื่น / ทางด่วน (บาท)',
                 border: OutlineInputBorder(),
@@ -338,12 +531,10 @@ class _HistoryTabState extends State<HistoryTab> {
       ),
     );
     if (ok == true) {
-      final fuel = double.tryParse(fuelCtrl.text.replaceAll(',', '')) ?? 0;
-      final extra = double.tryParse(extraCtrl.text.replaceAll(',', '')) ?? 0;
+      final fuel = double.tryParse(fuelText.replaceAll(',', '')) ?? 0;
+      final extra = double.tryParse(extraText.replaceAll(',', '')) ?? 0;
       widget.onUpdateExpenses(round.id, fuel, extra);
     }
-    fuelCtrl.dispose();
-    extraCtrl.dispose();
   }
 
   Widget _clientPill(String name, Color color) {
@@ -392,32 +583,42 @@ class _HistoryTabState extends State<HistoryTab> {
 
     double grandCash = 0;
     double grandTransfer = 0;
+    double grandFee = 0;
     double grandExpense = 0;
     int grandDelivered = 0;
     final perClientGrandCod = <String, double>{};
+    final perClientGrandFee = <String, double>{};
     final perClientGrandDelivered = <String, int>{};
 
     for (final r in visibleHistory) {
       if (_selectedClientId.isEmpty) {
         grandCash += r.cashCollected;
         grandTransfer += r.transferCollected;
+        grandFee += r.totalRoundFee;
         grandExpense += r.totalExpenses;
         grandDelivered += r.deliveredCount;
         for (final cid in r.clientIdsInRound) {
           perClientGrandCod[cid] =
               (perClientGrandCod[cid] ?? 0) + r.codCollectedForClient(cid);
+          perClientGrandFee[cid] =
+              (perClientGrandFee[cid] ?? 0) + r.feeForClient(cid);
           perClientGrandDelivered[cid] = (perClientGrandDelivered[cid] ?? 0) +
               r.deliveredCountForClient(cid);
         }
       } else {
         grandCash += r.cashCollectedForClient(_selectedClientId);
         grandTransfer += r.transferCollectedForClient(_selectedClientId);
+        grandFee += r.feeForClient(_selectedClientId);
         if (r.clientIdsInRound.length <= 1) {
           grandExpense += r.totalExpenses;
         }
         grandDelivered += r.deliveredCountForClient(_selectedClientId);
       }
     }
+
+    final grandCod = grandCash + grandTransfer;
+    final grandNetToRemit = grandCod - grandFee;
+    final grandRiderNet = grandFee - grandExpense;
 
     final selectedClientName = _selectedClientId.isNotEmpty
         ? _resolveClientName(_selectedClientId)
@@ -477,7 +678,7 @@ class _HistoryTabState extends State<HistoryTab> {
                     ),
                     SizedBox(height: 6),
                     Text(
-                      'เมื่อส่งเสร็จแล้วกด "ปิดรอบวิ่ง & บันทึกประวัติ"\nยอดเงินสด เงินโอน ค่าน้ำมัน และยอดแยกแต่ละเจ้าจะถูกเก็บไว้ที่นี่ครับ',
+                      'เมื่อส่งเสร็จแล้วกด "ปิดรอบวิ่ง & บันทึกประวัติ"\nยอดเงินสด เงินโอน ค่ารอบ ค่าน้ำมัน และยอดคืนแต่ละเจ้าจะถูกเก็บไว้ที่นี่ครับ',
                       textAlign: TextAlign.center,
                       style: TextStyle(color: Colors.grey),
                     ),
@@ -599,7 +800,7 @@ class _HistoryTabState extends State<HistoryTab> {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        '฿${_formatMoney(grandCash + grandTransfer)}',
+                        '฿${_formatMoney(grandCod)}',
                         style: const TextStyle(
                           fontSize: 28,
                           fontWeight: FontWeight.w900,
@@ -625,12 +826,36 @@ class _HistoryTabState extends State<HistoryTab> {
                           const SizedBox(width: 8),
                           Expanded(
                             child: _StatPill(
-                              label: '⛽ ค่าใช้จ่าย',
-                              value: '฿${_formatMoney(grandExpense)}',
+                              label: '🛵 ค่ารอบ',
+                              value: '฿${_formatMoney(grandFee)}',
                             ),
                           ),
                         ],
                       ),
+                      if (grandFee > 0 || grandExpense > 0) ...[
+                        const SizedBox(height: 8),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: _StatPill(
+                                label: '🏦 คืนร้าน (หักค่ารอบ)',
+                                value: '฿${_formatMoney(grandNetToRemit)}',
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: _StatPill(
+                                label: grandExpense > 0
+                                    ? '💼 สุทธิไรเดอร์ (หักจ่าย ฿${_formatMoney(grandExpense)})'
+                                    : '⛽ ค่าใช้จ่าย',
+                                value: grandExpense > 0
+                                    ? '฿${_formatMoney(grandRiderNet)}'
+                                    : '฿${_formatMoney(grandExpense)}',
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
                       if (_selectedClientId.isEmpty &&
                           perClientGrandCod.length > 1) ...[
                         const SizedBox(height: 12),
@@ -644,7 +869,7 @@ class _HistoryTabState extends State<HistoryTab> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               const Text(
-                                'ยอดสะสมแยกตามเจ้า:',
+                                'ยอดสะสมแยกตามเจ้า (หักค่ารอบแล้ว):',
                                 style: TextStyle(
                                   fontSize: 11.5,
                                   fontWeight: FontWeight.w700,
@@ -656,6 +881,8 @@ class _HistoryTabState extends State<HistoryTab> {
                                 final name = _resolveClientName(e.key);
                                 final color = _clientColor(e.key);
                                 final del = perClientGrandDelivered[e.key] ?? 0;
+                                final fee = perClientGrandFee[e.key] ?? 0;
+                                final net = e.value - fee;
                                 return Padding(
                                   padding: const EdgeInsets.only(bottom: 4),
                                   child: Row(
@@ -673,19 +900,23 @@ class _HistoryTabState extends State<HistoryTab> {
                                       const SizedBox(width: 6),
                                       Expanded(
                                         child: Text(
-                                          '$name ($del จุด)',
+                                          fee > 0
+                                              ? '$name ($del จุด • COD ฿${_formatMoney(e.value)} - ค่ารอบ ฿${_formatMoney(fee)})'
+                                              : '$name ($del จุด)',
                                           style: const TextStyle(
-                                            fontSize: 12.5,
+                                            fontSize: 12,
                                             color: Colors.white,
                                             fontWeight: FontWeight.w600,
                                           ),
                                         ),
                                       ),
                                       Text(
-                                        '฿${_formatMoney(e.value)}',
+                                        fee > 0
+                                            ? 'คืน ฿${_formatMoney(net)}'
+                                            : '฿${_formatMoney(e.value)}',
                                         style: const TextStyle(
                                           fontWeight: FontWeight.w800,
-                                          fontSize: 13,
+                                          fontSize: 12.5,
                                           color: Colors.white,
                                         ),
                                       ),
@@ -726,6 +957,10 @@ class _HistoryTabState extends State<HistoryTab> {
                         ? round.transferCollected
                         : round.transferCollectedForClient(_selectedClientId);
                     final codCollected = cashCollected + transferCollected;
+                    final roundFee = _selectedClientId.isEmpty
+                        ? round.totalRoundFee
+                        : round.feeForClient(_selectedClientId);
+                    final netToRemit = codCollected - roundFee;
                     final unfinishedStops = scopedStops
                         .where((s) => s.status != StopStatus.delivered)
                         .toList();
@@ -796,23 +1031,41 @@ class _HistoryTabState extends State<HistoryTab> {
                         subtitle: Text(
                           'ส่งแล้ว $deliveredCount/${scopedStops.length} จุด'
                           ' • สด ฿${_formatMoney(cashCollected)} | โอน ฿${_formatMoney(transferCollected)}'
+                          '${roundFee > 0 ? '\n🛵 ค่ารอบ -฿${_formatMoney(roundFee)} → 🏦 คืนร้าน ฿${_formatMoney(netToRemit)}' : ''}'
                           '${(_selectedClientId.isEmpty || cidsInRound.length <= 1) && round.totalExpenses > 0 ? ' • จ่าย ฿${_formatMoney(round.totalExpenses)}' : ''}',
                         ),
-                        trailing: Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 10, vertical: 4),
-                          decoration: BoxDecoration(
-                            color: AppTheme.codAmber.withAlpha(35),
-                            borderRadius: BorderRadius.circular(99),
-                          ),
-                          child: Text(
-                            '฿${_formatMoney(codCollected)}',
-                            style: TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w800,
-                              color: Colors.amber.shade800,
+                        trailing: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 4),
+                              decoration: BoxDecoration(
+                                color: (roundFee > 0
+                                        ? AppTheme.successEmerald
+                                        : AppTheme.codAmber)
+                                    .withAlpha(35),
+                                borderRadius: BorderRadius.circular(99),
+                              ),
+                              child: Text(
+                                '฿${_formatMoney(roundFee > 0 ? netToRemit : codCollected)}',
+                                style: TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w800,
+                                  color: roundFee > 0
+                                      ? AppTheme.successEmerald
+                                      : Colors.amber.shade800,
+                                ),
+                              ),
                             ),
-                          ),
+                            if (roundFee > 0)
+                              const Text(
+                                'คืนร้าน',
+                                style:
+                                    TextStyle(fontSize: 10, color: Colors.grey),
+                              ),
+                          ],
                         ),
                         childrenPadding:
                             const EdgeInsets.fromLTRB(14, 0, 14, 12),
@@ -832,7 +1085,7 @@ class _HistoryTabState extends State<HistoryTab> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   const Text(
-                                    'สรุปยอด COD แยกเจ้าในรอบนี้',
+                                    'สรุปยอด COD & ค่ารอบแยกเจ้าในรอบนี้',
                                     style: TextStyle(
                                       fontSize: 11.5,
                                       fontWeight: FontWeight.bold,
@@ -852,8 +1105,10 @@ class _HistoryTabState extends State<HistoryTab> {
                                     final cTrans =
                                         round.transferCollectedForClient(cid);
                                     final cod = cCash + cTrans;
+                                    final cFee = round.feeForClient(cid);
+                                    final cNet = cod - cFee;
                                     return Padding(
-                                      padding: const EdgeInsets.only(bottom: 3),
+                                      padding: const EdgeInsets.only(bottom: 4),
                                       child: Row(
                                         children: [
                                           Icon(Icons.circle,
@@ -861,13 +1116,17 @@ class _HistoryTabState extends State<HistoryTab> {
                                           const SizedBox(width: 6),
                                           Expanded(
                                             child: Text(
-                                              '$name ($del/$cnt จุด • สด ${_formatMoney(cCash)} | โอน ${_formatMoney(cTrans)})',
+                                              cFee > 0
+                                                  ? '$name ($del/$cnt • COD ฿${_formatMoney(cod)} - ค่ารอบ ฿${_formatMoney(cFee)})'
+                                                  : '$name ($del/$cnt จุด • สด ${_formatMoney(cCash)} | โอน ${_formatMoney(cTrans)})',
                                               style: const TextStyle(
                                                   fontSize: 12),
                                             ),
                                           ),
                                           Text(
-                                            '฿${_formatMoney(cod)}',
+                                            cFee > 0
+                                                ? 'คืน ฿${_formatMoney(cNet)}'
+                                                : '฿${_formatMoney(cod)}',
                                             style: const TextStyle(
                                               fontWeight: FontWeight.bold,
                                               fontSize: 12.5,
@@ -999,6 +1258,19 @@ class _HistoryTabState extends State<HistoryTab> {
                                   label: const Text('แชร์แยกเจ้า'),
                                 ),
                               OutlinedButton.icon(
+                                onPressed: () =>
+                                    _editFeesDialog(context, round),
+                                icon: const Icon(Icons.two_wheeler, size: 18),
+                                label: const Text('ค่ารอบ'),
+                              ),
+                              OutlinedButton.icon(
+                                onPressed: () =>
+                                    _editExpensesDialog(context, round),
+                                icon: const Icon(Icons.local_gas_station,
+                                    size: 18),
+                                label: const Text('ค่าน้ำมัน'),
+                              ),
+                              OutlinedButton.icon(
                                 onPressed: () async {
                                   final csv = _buildCsvText(
                                     round,
@@ -1012,13 +1284,6 @@ class _HistoryTabState extends State<HistoryTab> {
                                 },
                                 icon: const Icon(Icons.table_view, size: 18),
                                 label: const Text('แชร์ CSV'),
-                              ),
-                              OutlinedButton.icon(
-                                onPressed: () =>
-                                    _editExpensesDialog(context, round),
-                                icon: const Icon(Icons.local_gas_station,
-                                    size: 18),
-                                label: const Text('ค่าน้ำมัน'),
                               ),
                               if (unfinishedStops.isNotEmpty)
                                 FilledButton.tonalIcon(
@@ -1066,11 +1331,15 @@ class _StatPill extends StatelessWidget {
         children: [
           Text(
             label,
-            style: const TextStyle(fontSize: 11, color: Colors.white70),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 10.5, color: Colors.white70),
           ),
           const SizedBox(height: 1),
           Text(
             value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
             style: const TextStyle(
               fontSize: 14,
               fontWeight: FontWeight.w800,

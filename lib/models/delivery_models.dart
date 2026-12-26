@@ -6,16 +6,39 @@ enum StopPriority { normal, first, last }
 
 enum PaymentMethod { none, cash, transfer }
 
+enum ClientFeeType { perStop, flatRound }
+
 class DeliveryClient {
   DeliveryClient({
     required this.id,
     required this.name,
     required this.colorValue,
+    this.feeType = ClientFeeType.perStop,
+    this.feeRate = 0,
   });
 
   final String id;
   String name;
   int colorValue;
+  ClientFeeType feeType;
+  double feeRate;
+
+  double calculateFee(int deliveredCount) {
+    if (feeRate <= 0 || deliveredCount <= 0) return 0;
+    return switch (feeType) {
+      ClientFeeType.perStop => feeRate * deliveredCount,
+      ClientFeeType.flatRound => feeRate,
+    };
+  }
+
+  String get feeLabel {
+    if (feeRate <= 0) return 'ยังไม่ตั้งค่ารอบ';
+    final amount = feeRate.round();
+    return switch (feeType) {
+      ClientFeeType.perStop => '฿$amount/จุด',
+      ClientFeeType.flatRound => 'เหมา ฿$amount/รอบ',
+    };
+  }
 
   static const List<int> presetColorValues = [
     0xFF0284C7, // Sky Blue
@@ -45,11 +68,15 @@ class DeliveryClient {
     String? id,
     String? name,
     int? colorValue,
+    ClientFeeType? feeType,
+    double? feeRate,
   }) {
     return DeliveryClient(
       id: id ?? this.id,
       name: name ?? this.name,
       colorValue: colorValue ?? this.colorValue,
+      feeType: feeType ?? this.feeType,
+      feeRate: feeRate ?? this.feeRate,
     );
   }
 
@@ -57,6 +84,8 @@ class DeliveryClient {
         'id': id,
         'name': name,
         'colorValue': colorValue,
+        'feeType': feeType.name,
+        'feeRate': feeRate,
       };
 
   factory DeliveryClient.fromJson(Map<String, dynamic> json) => DeliveryClient(
@@ -64,6 +93,11 @@ class DeliveryClient {
         name: json['name'] as String? ?? 'ลูกค้า',
         colorValue:
             (json['colorValue'] as num?)?.toInt() ?? presetColorValues[0],
+        feeType: ClientFeeType.values.firstWhere(
+          (t) => t.name == json['feeType'],
+          orElse: () => ClientFeeType.perStop,
+        ),
+        feeRate: (json['feeRate'] as num?)?.toDouble() ?? 0,
       );
 }
 
@@ -231,10 +265,12 @@ class DeliveryRound {
     required this.totalDistanceKm,
     this.fuelCost = 0,
     this.extraExpense = 0,
+    this.roundFee = 0,
+    Map<String, double>? clientFees,
     this.clientId = '',
     this.clientName = '',
     this.clientNames = const {},
-  });
+  }) : clientFees = clientFees != null ? Map<String, double>.from(clientFees) : {};
 
   final String id;
   final DateTime finishedAt;
@@ -242,6 +278,8 @@ class DeliveryRound {
   final double totalDistanceKm;
   double fuelCost;
   double extraExpense;
+  double roundFee;
+  Map<String, double> clientFees;
   final String clientId;
   final String clientName;
   final Map<String, String> clientNames;
@@ -272,6 +310,17 @@ class DeliveryRound {
   double get totalExpenses => fuelCost + extraExpense;
 
   double get netCashOnHand => cashCollected - totalExpenses;
+
+  double get totalRoundFee {
+    if (clientFees.isNotEmpty) {
+      return clientFees.values.fold(0.0, (sum, v) => sum + v);
+    }
+    return roundFee;
+  }
+
+  double get totalNetToRemit => codCollected - totalRoundFee;
+
+  double get riderNetIncome => totalRoundFee - totalExpenses;
 
   /// Ordered list of distinct client IDs present in this round's stops.
   List<String> get clientIdsInRound {
@@ -320,6 +369,22 @@ class DeliveryRound {
   double codCollectedForClient(String cid) =>
       cashCollectedForClient(cid) + transferCollectedForClient(cid);
 
+  double feeForClient(String cid) {
+    if (clientFees.containsKey(cid)) {
+      return clientFees[cid] ?? 0;
+    }
+    if (clientFees.isEmpty &&
+        roundFee > 0 &&
+        clientIdsInRound.length == 1 &&
+        clientIdsInRound.first == cid) {
+      return roundFee;
+    }
+    return 0;
+  }
+
+  double netToRemitForClient(String cid) =>
+      codCollectedForClient(cid) - feeForClient(cid);
+
   String resolveClientName(String cid, {Map<String, String>? fallbackNames}) {
     if (cid.isEmpty) return 'ไม่ระบุเจ้า';
     final fromSnapshot = clientNames[cid];
@@ -336,6 +401,8 @@ class DeliveryRound {
         'totalDistanceKm': totalDistanceKm,
         'fuelCost': fuelCost,
         'extraExpense': extraExpense,
+        'roundFee': roundFee,
+        'clientFees': clientFees,
         'clientId': clientId,
         'clientName': clientName,
         'clientNames': clientNames,
@@ -350,6 +417,14 @@ class DeliveryRound {
         namesMap[e.key.toString()] = e.value.toString();
       }
     }
+    final rawFees = json['clientFees'];
+    final feesMap = <String, double>{};
+    if (rawFees is Map) {
+      for (final e in rawFees.entries) {
+        final v = (e.value as num?)?.toDouble();
+        if (v != null) feesMap[e.key.toString()] = v;
+      }
+    }
     return DeliveryRound(
       id: json['id'] as String,
       finishedAt: DateTime.tryParse(json['finishedAt'] as String? ?? '') ??
@@ -357,6 +432,8 @@ class DeliveryRound {
       totalDistanceKm: (json['totalDistanceKm'] as num?)?.toDouble() ?? 0,
       fuelCost: (json['fuelCost'] as num?)?.toDouble() ?? 0,
       extraExpense: (json['extraExpense'] as num?)?.toDouble() ?? 0,
+      roundFee: (json['roundFee'] as num?)?.toDouble() ?? 0,
+      clientFees: feesMap,
       clientId: json['clientId'] as String? ?? '',
       clientName: json['clientName'] as String? ?? '',
       clientNames: namesMap,

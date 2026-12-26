@@ -94,21 +94,41 @@ void main() {
       expect(round.netCashOnHand, 200);
     });
 
-    test('serializes DeliveryClient and separates per-client COD/cash/transfer in DeliveryRound', () {
+    test('serializes DeliveryClient and separates per-client COD/cash/transfer and custom fees in DeliveryRound', () {
       final client = DeliveryClient(
         id: 'cl_1',
         name: 'ปี่เก๋',
         colorValue: DeliveryClient.presetColorValues[0],
+        feeType: ClientFeeType.perStop,
+        feeRate: 25,
       );
       final restoredClient = DeliveryClient.fromJson(client.toJson());
       expect(restoredClient.id, 'cl_1');
       expect(restoredClient.name, 'ปี่เก๋');
       expect(restoredClient.colorValue, DeliveryClient.presetColorValues[0]);
+      expect(restoredClient.feeType, ClientFeeType.perStop);
+      expect(restoredClient.feeRate, 25);
+      expect(restoredClient.calculateFee(4), 100);
+      expect(restoredClient.calculateFee(0), 0);
+
+      final flatClient = DeliveryClient(
+        id: 'cl_2',
+        name: 'ปี่ส้ม',
+        colorValue: DeliveryClient.presetColorValues[1],
+        feeType: ClientFeeType.flatRound,
+        feeRate: 150,
+      );
+      expect(flatClient.calculateFee(1), 150);
+      expect(flatClient.calculateFee(10), 150);
+      expect(flatClient.calculateFee(0), 0);
 
       final round = DeliveryRound(
         id: 'rd_multi',
         finishedAt: DateTime(2026, 12, 26, 12, 0),
         totalDistanceKm: 18.4,
+        fuelCost: 60,
+        extraExpense: 20,
+        clientFees: {'cl_1': 50, 'cl_2': 150},
         clientNames: {'cl_1': 'ปี่เก๋', 'cl_2': 'ปี่ส้ม'},
         stops: [
           DeliveryStop(
@@ -153,9 +173,16 @@ void main() {
       expect(restoredRound.cashCollectedForClient('cl_1'), 200);
       expect(restoredRound.transferCollectedForClient('cl_1'), 150);
       expect(restoredRound.codCollectedForClient('cl_1'), 350);
+      expect(restoredRound.feeForClient('cl_1'), 50);
+      expect(restoredRound.netToRemitForClient('cl_1'), 300);
       expect(restoredRound.deliveredCountForClient('cl_2'), 1);
       expect(restoredRound.failedCountForClient('cl_2'), 1);
       expect(restoredRound.codCollectedForClient('cl_2'), 400);
+      expect(restoredRound.feeForClient('cl_2'), 150);
+      expect(restoredRound.netToRemitForClient('cl_2'), 250);
+      expect(restoredRound.totalRoundFee, 200);
+      expect(restoredRound.totalNetToRemit, 550);
+      expect(restoredRound.riderNetIncome, 120);
       expect(restoredRound.resolveClientName('cl_1'), 'ปี่เก๋');
       expect(restoredRound.resolveClientName('cl_2'), 'ปี่ส้ม');
       expect(restoredRound.resolveClientName(''), 'ไม่ระบุเจ้า');
