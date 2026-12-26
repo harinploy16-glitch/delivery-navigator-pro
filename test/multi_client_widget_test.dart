@@ -5,6 +5,8 @@ import 'package:delivery_navigator/screens/history_tab.dart';
 import 'package:delivery_navigator/services/link_parser.dart';
 import 'package:delivery_navigator/widgets/batch_order_sheet.dart';
 import 'package:delivery_navigator/widgets/client_manager_sheet.dart';
+import 'package:delivery_navigator/widgets/customer_book_sheet.dart';
+import 'package:delivery_navigator/widgets/load_sequence_sheet.dart';
 import 'package:delivery_navigator/widgets/stop_editor_sheet.dart';
 
 void main() {
@@ -278,5 +280,238 @@ void main() {
 
     expect(savedFees, {'c1': 80.0, 'c2': 100.0});
     expect(savedTotal, 180.0);
+  });
+
+  testWidgets('HistoryTab toggles per-client settlement status and updates pending total',
+      (tester) async {
+    final clients = [
+      DeliveryClient(id: 'c1', name: 'ปี่เก๋', colorValue: 0xFF0284C7),
+      DeliveryClient(id: 'c2', name: 'ปี่ส้ม', colorValue: 0xFFEA580C),
+    ];
+    final history = [
+      DeliveryRound(
+        id: 'rd_settle_ui',
+        finishedAt: DateTime.now(),
+        totalDistanceKm: 8.5,
+        clientFees: {'c1': 50, 'c2': 100},
+        clientNames: {'c1': 'ปี่เก๋', 'c2': 'ปี่ส้ม'},
+        stops: [
+          DeliveryStop(
+            id: '1',
+            clientId: 'c1',
+            address: 'A',
+            codAmount: 300,
+            status: StopStatus.delivered,
+          ),
+          DeliveryStop(
+            id: '2',
+            clientId: 'c2',
+            address: 'B',
+            codAmount: 500,
+            status: StopStatus.delivered,
+          ),
+        ],
+      ),
+    ];
+
+    String? toggledClient;
+    bool? toggledState;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: HistoryTab(
+          history: history,
+          clients: clients,
+          onReopenUnfinished: (_) {},
+          onUpdateExpenses: (_, __, ___) {},
+          onUpdateFees: (_, __, ___) {},
+          onToggleClientSettled: (_, cid, settled) {
+            toggledClient = cid;
+            toggledState = settled;
+          },
+          onDeleteRound: (_) {},
+          onClearAll: () {},
+        ),
+      ),
+    );
+
+    // Total pending remit = (300 - 50) + (500 - 100) = 650
+    expect(find.text('฿650'), findsWidgets);
+
+    // Expand round and tap first "รอโอนคืน" chip (c1)
+    await tester.tap(find.byType(ExpansionTile));
+    await tester.pumpAndSettle();
+
+    final settleChips = find.text('รอโอนคืน');
+    expect(settleChips, findsNWidgets(2));
+    await tester.ensureVisible(settleChips.first);
+    await tester.pumpAndSettle();
+    await tester.tap(settleChips.first);
+    await tester.pumpAndSettle();
+
+    expect(toggledClient, 'c1');
+    expect(toggledState, isTrue);
+    // Remaining pending remit = 400
+    expect(find.text('฿400'), findsWidgets);
+  });
+
+  testWidgets('LoadSequenceSheet displays stops in reverse delivery order with pack checklist',
+      (tester) async {
+    final stops = [
+      DeliveryStop(id: '1', customerName: 'จุดแรก คุณเอ', address: 'A', parcelCount: 1),
+      DeliveryStop(id: '2', customerName: 'จุดกลาง คุณบี', address: 'B', parcelCount: 2),
+      DeliveryStop(id: '3', customerName: 'จุดท้าย คุณซี', address: 'C', parcelCount: 1),
+    ];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: LoadSequenceSheet(
+            activeStops: stops,
+            clients: DeliveryClient.defaultClients(),
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('จัดขึ้นรถแล้ว 0/3 จุด (0/4 ชิ้น)'), findsOneWidget);
+    expect(find.text('⬇️ วางล่างสุด / ในสุด'), findsOneWidget);
+    expect(find.text('⬆️ วางบนสุด (ส่งก่อน)'), findsOneWidget);
+
+    // First item in reverse list is stop #3 (จุดท้าย คุณซี)
+    final topY = tester.getTopLeft(find.text('จุดท้าย คุณซี')).dy;
+    final bottomY = tester.getTopLeft(find.text('จุดแรก คุณเอ')).dy;
+    expect(topY, lessThan(bottomY));
+
+    // Tick first stop to pack
+    await tester.tap(find.text('จุดท้าย คุณซี'));
+    await tester.pumpAndSettle();
+    expect(find.text('จัดขึ้นรถแล้ว 1/3 จุด (1/4 ชิ้น)'), findsOneWidget);
+  });
+
+  testWidgets('StopEditorSheet auto-fills coordinates from SavedCustomer when phone matches',
+      (tester) async {
+    final savedCustomers = [
+      SavedCustomer(
+        id: 'cust_1',
+        phone: '0891112222',
+        name: 'คุณสมหญิง ประจำ',
+        address: 'บ้านสีฟ้า',
+        lat: 18.7883,
+        lng: 98.9853,
+        note: 'วางหน้าประตู',
+        deliveredCount: 5,
+      ),
+    ];
+
+    StopEditorResult? result;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (ctx) => ElevatedButton(
+              onPressed: () async {
+                result = await showModalBottomSheet<StopEditorResult>(
+                  context: ctx,
+                  isScrollControlled: true,
+                  builder: (_) => StopEditorSheet(
+                    clients: DeliveryClient.defaultClients(),
+                    defaultClientId: 'client_1',
+                    savedCustomers: savedCustomers,
+                  ),
+                );
+              },
+              child: const Text('open_editor'),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('open_editor'));
+    await tester.pumpAndSettle();
+
+    // Paste order text without coordinates but with regular customer's phone
+    await tester.enterText(
+      find.byType(TextField).first,
+      'คุณสมหญิง 089-111-2222 300',
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('พบลูกค้าประจำ: คุณสมหญิง ประจำ'), findsOneWidget);
+
+    final saveBtn = find.text('บันทึกจุดส่ง');
+    await tester.ensureVisible(saveBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(saveBtn);
+    await tester.pumpAndSettle();
+
+    expect(result?.stop, isNotNull);
+    expect(result!.stop!.lat, closeTo(18.7883, 0.0001));
+    expect(result!.stop!.lng, closeTo(98.9853, 0.0001));
+    expect(result!.stop!.note, 'วางหน้าประตู');
+  });
+
+  testWidgets('CustomerBookSheet filters saved customers and adds selected to round',
+      (tester) async {
+    final customers = [
+      SavedCustomer(
+        id: 'c1',
+        phone: '0811112222',
+        name: 'ร้านกาแฟดอยช้าง',
+        lat: 19.9105,
+        lng: 99.8406,
+        deliveredCount: 3,
+      ),
+      SavedCustomer(
+        id: 'c2',
+        phone: '0823334444',
+        name: 'บ้านคุณแป้ง',
+        lat: 19.9000,
+        lng: 99.8300,
+        deliveredCount: 1,
+      ),
+    ];
+
+    SavedCustomer? added;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (ctx) => ElevatedButton(
+              onPressed: () {
+                showModalBottomSheet<void>(
+                  context: ctx,
+                  isScrollControlled: true,
+                  builder: (_) => CustomerBookSheet(
+                    customers: customers,
+                    clients: DeliveryClient.defaultClients(),
+                    onAddToRound: (c) => added = c,
+                    onDeleteCustomer: (_) {},
+                  ),
+                );
+              },
+              child: const Text('open_book'),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('open_book'));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byType(TextField), '082333');
+    await tester.pumpAndSettle();
+
+    expect(find.text('บ้านคุณแป้ง'), findsOneWidget);
+    expect(find.text('ร้านกาแฟดอยช้าง'), findsNothing);
+
+    await tester.tap(find.text('เพิ่มลงรอบนี้'));
+    await tester.pumpAndSettle();
+
+    expect(added?.id, 'c2');
   });
 }

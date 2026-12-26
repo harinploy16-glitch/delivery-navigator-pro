@@ -27,12 +27,14 @@ class StopEditorSheet extends StatefulWidget {
     this.isEditing = false,
     this.clients = const [],
     this.defaultClientId = '',
+    this.savedCustomers = const [],
   });
 
   final DeliveryStop? initialStop;
   final bool isEditing;
   final List<DeliveryClient> clients;
   final String defaultClientId;
+  final List<SavedCustomer> savedCustomers;
 
   @override
   State<StopEditorSheet> createState() => _StopEditorSheetState();
@@ -57,6 +59,7 @@ class _StopEditorSheetState extends State<StopEditorSheet> {
   String _photoPath = '';
   bool _parsing = false;
   String _parseSummary = '';
+  SavedCustomer? _matchedCustomer;
 
   @override
   void initState() {
@@ -87,6 +90,41 @@ class _StopEditorSheetState extends State<StopEditorSheet> {
     _timeWindowStart = s?.timeWindowStart ?? '';
     _timeWindowEnd = s?.timeWindowEnd ?? '';
     _photoPath = s?.photoPath ?? '';
+    _matchedCustomer = _findSavedCustomerByPhone(_phoneCtrl.text);
+  }
+
+  SavedCustomer? _findSavedCustomerByPhone(String rawPhone) {
+    final norm = SavedCustomer.normalizePhone(rawPhone);
+    if (norm.length < 9) return null;
+    for (final c in widget.savedCustomers) {
+      if (c.phone == norm) return c;
+    }
+    return null;
+  }
+
+  void _applySavedCustomer(SavedCustomer c, {bool overwriteAll = false}) {
+    setState(() {
+      if (overwriteAll || _latCtrl.text.trim().isEmpty || _lngCtrl.text.trim().isEmpty) {
+        _latCtrl.text = c.lat.toStringAsFixed(6);
+        _lngCtrl.text = c.lng.toStringAsFixed(6);
+      }
+      if (overwriteAll || _nameCtrl.text.trim().isEmpty) {
+        _nameCtrl.text = c.name;
+      }
+      if (overwriteAll || _addrCtrl.text.trim().isEmpty) {
+        _addrCtrl.text = c.address;
+      }
+      if (overwriteAll || (_noteCtrl.text.trim().isEmpty && c.note.isNotEmpty)) {
+        _noteCtrl.text = c.note;
+      }
+      if ((overwriteAll ||
+              _timeConstraintType == DeliveryTimeConstraintType.none) &&
+          c.hasTimeLimit) {
+        _timeConstraintType = c.timeConstraintType;
+        _timeWindowStart = c.timeWindowStart;
+        _timeWindowEnd = c.timeWindowEnd;
+      }
+    });
   }
 
   @override
@@ -203,6 +241,26 @@ class _StopEditorSheetState extends State<StopEditorSheet> {
         _latCtrl.text = parsed.point!.latitude.toStringAsFixed(6);
         _lngCtrl.text = parsed.point!.longitude.toStringAsFixed(6);
         found.add('พิกัด');
+      }
+      // Auto-match regular customer by phone!
+      final match = _findSavedCustomerByPhone(_phoneCtrl.text);
+      _matchedCustomer = match;
+      if (match != null) {
+        if (parsed.point == null &&
+            (_latCtrl.text.trim().isEmpty || _lngCtrl.text.trim().isEmpty)) {
+          _latCtrl.text = match.lat.toStringAsFixed(6);
+          _lngCtrl.text = match.lng.toStringAsFixed(6);
+          found.add('✨ พิกัดลูกค้าประจำ');
+        }
+        if (_noteCtrl.text.trim().isEmpty && match.note.isNotEmpty) {
+          _noteCtrl.text = match.note;
+        }
+        if (_timeConstraintType == DeliveryTimeConstraintType.none &&
+            match.hasTimeLimit) {
+          _timeConstraintType = match.timeConstraintType;
+          _timeWindowStart = match.timeWindowStart;
+          _timeWindowEnd = match.timeWindowEnd;
+        }
       }
       if (showBanner) {
         _parseSummary = found.isEmpty
@@ -485,6 +543,17 @@ class _StopEditorSheetState extends State<StopEditorSheet> {
                   child: TextField(
                     controller: _phoneCtrl,
                     keyboardType: TextInputType.phone,
+                    onChanged: (v) {
+                      final match = _findSavedCustomerByPhone(v);
+                      if (match?.id != _matchedCustomer?.id) {
+                        setState(() => _matchedCustomer = match);
+                        if (match != null &&
+                            (_latCtrl.text.trim().isEmpty ||
+                                _lngCtrl.text.trim().isEmpty)) {
+                          _applySavedCustomer(match);
+                        }
+                      }
+                    },
                     decoration: const InputDecoration(
                       labelText: 'เบอร์โทรลูกค้า',
                       prefixIcon: Icon(Icons.phone, size: 18),
@@ -508,6 +577,49 @@ class _StopEditorSheetState extends State<StopEditorSheet> {
                 ),
               ],
             ),
+            if (_matchedCustomer != null) ...[
+              const SizedBox(height: 8),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: AppTheme.successEmerald.withAlpha(24),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                      color: AppTheme.successEmerald.withAlpha(130)),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(
+                      Icons.auto_awesome,
+                      size: 17,
+                      color: AppTheme.successEmerald,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'พบลูกค้าประจำ: ${_matchedCustomer!.name} (เคยส่ง ${_matchedCustomer!.deliveredCount} ครั้ง)',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    TextButton(
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      onPressed: () => _applySavedCustomer(
+                        _matchedCustomer!,
+                        overwriteAll: true,
+                      ),
+                      child: const Text('ดึงพิกัด/ข้อมูล'),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             const SizedBox(height: 10),
             Row(
               children: [

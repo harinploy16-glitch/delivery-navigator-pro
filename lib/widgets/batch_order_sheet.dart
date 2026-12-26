@@ -10,11 +10,15 @@ class BatchOrderSheet extends StatefulWidget {
     required this.stops,
     this.clients = const [],
     this.initialClientId = '',
+    this.savedCustomers = const [],
+    this.onAutoMatchedNewStops,
   });
 
   final List<DeliveryStop> stops;
   final List<DeliveryClient> clients;
   final String initialClientId;
+  final List<SavedCustomer> savedCustomers;
+  final ValueChanged<List<DeliveryStop>>? onAutoMatchedNewStops;
 
   @override
   State<BatchOrderSheet> createState() => _BatchOrderSheetState();
@@ -53,6 +57,15 @@ class _BatchOrderSheetState extends State<BatchOrderSheet> {
     if (_targetClientId.isEmpty) return null;
     for (final c in widget.clients) {
       if (c.id == _targetClientId) return c;
+    }
+    return null;
+  }
+
+  SavedCustomer? _findSavedCustomer(String phone) {
+    final norm = SavedCustomer.normalizePhone(phone);
+    if (norm.length < 9) return null;
+    for (final c in widget.savedCustomers) {
+      if (c.phone == norm) return c;
     }
     return null;
   }
@@ -119,10 +132,10 @@ class _BatchOrderSheetState extends State<BatchOrderSheet> {
     _parse(text);
   }
 
-  /// Returns list of (targetStopIndex0BasedInTargetStops?, targetStop?, ParsedBatchOrder)
-  List<(int?, DeliveryStop?, ParsedBatchOrder)> _computeMatches() {
+  /// Returns list of (targetStopIndex0BasedInTargetStops?, targetStop?, ParsedBatchOrder, SavedCustomer?)
+  List<(int?, DeliveryStop?, ParsedBatchOrder, SavedCustomer?)> _computeMatches() {
     final target = _targetStops;
-    final results = <(int?, DeliveryStop?, ParsedBatchOrder)>[];
+    final results = <(int?, DeliveryStop?, ParsedBatchOrder, SavedCustomer?)>[];
     for (var i = 0; i < _orders.length; i++) {
       final order = _orders[i];
       int? targetIdx;
@@ -141,9 +154,11 @@ class _BatchOrderSheetState extends State<BatchOrderSheet> {
           targetIdx = idx;
         }
       }
-      results.add(
-        (targetIdx, targetIdx != null ? target[targetIdx] : null, order),
-      );
+      final targetStop = targetIdx != null ? target[targetIdx] : null;
+      final savedMatch = (targetStop == null && _manualOverrides[i] != -1)
+          ? _findSavedCustomer(order.phone)
+          : null;
+      results.add((targetIdx, targetStop, order, savedMatch));
     }
     return results;
   }
@@ -210,18 +225,56 @@ class _BatchOrderSheetState extends State<BatchOrderSheet> {
   void _applyAll() {
     final matches = _computeMatches();
     final mapped = <String, ParsedBatchOrder>{};
-    for (final (_, stop, order) in matches) {
+    final autoNewStops = <DeliveryStop>[];
+    final effectiveClientId = _targetClientId.isNotEmpty
+        ? _targetClientId
+        : (widget.clients.isNotEmpty ? widget.clients.first.id : '');
+
+    for (var i = 0; i < matches.length; i++) {
+      final (_, stop, order, savedMatch) = matches[i];
       if (stop != null) {
         mapped[stop.id] = order;
+      } else if (savedMatch != null && widget.onAutoMatchedNewStops != null) {
+        autoNewStops.add(
+          DeliveryStop(
+            id: 'st_auto_${DateTime.now().microsecondsSinceEpoch}_$i',
+            clientId: effectiveClientId.isNotEmpty
+                ? effectiveClientId
+                : savedMatch.clientId,
+            customerName:
+                order.title.isNotEmpty ? order.title : savedMatch.name,
+            address: order.address.isNotEmpty
+                ? order.address
+                : savedMatch.address,
+            phone: order.phone.isNotEmpty ? order.phone : savedMatch.phone,
+            codAmount: order.codAmount,
+            note: order.note.isNotEmpty ? order.note : savedMatch.note,
+            timeConstraintType: order.hasTimeLimit
+                ? order.timeConstraintType
+                : savedMatch.timeConstraintType,
+            timeWindowStart: order.hasTimeLimit
+                ? order.timeWindowStart
+                : savedMatch.timeWindowStart,
+            timeWindowEnd: order.hasTimeLimit
+                ? order.timeWindowEnd
+                : savedMatch.timeWindowEnd,
+            lat: savedMatch.lat,
+            lng: savedMatch.lng,
+            hasCustomerInfo: true,
+          ),
+        );
       }
     }
-    if (mapped.isEmpty) {
+    if (mapped.isEmpty && autoNewStops.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('ยังไม่มีออเดอร์ที่จับคู่กับหมุดได้ ลองแตะเลือกจุดเองครับ'),
         ),
       );
       return;
+    }
+    if (autoNewStops.isNotEmpty) {
+      widget.onAutoMatchedNewStops?.call(autoNewStops);
     }
     Navigator.pop(context, mapped);
   }
@@ -233,7 +286,12 @@ class _BatchOrderSheetState extends State<BatchOrderSheet> {
     final cs = Theme.of(context).colorScheme;
     final targetStops = _targetStops;
     final matches = _computeMatches();
-    final matchedCount = matches.where((m) => m.$2 != null).length;
+    final pinMatchedCount = matches.where((m) => m.$2 != null).length;
+    final autoBookCount = matches
+        .where((m) =>
+            m.$2 == null && m.$4 != null && widget.onAutoMatchedNewStops != null)
+        .length;
+    final matchedCount = pinMatchedCount + autoBookCount;
     final selectedClient = _selectedClient;
 
     return SafeArea(
@@ -416,7 +474,7 @@ class _BatchOrderSheetState extends State<BatchOrderSheet> {
                     if (_orders.isNotEmpty) ...[
                       const SizedBox(height: 8),
                       Text(
-                        'ตัวอย่างการจับคู่ (พบ ${_orders.length} ออเดอร์ • จับคู่ได้ $matchedCount จุด • แตะแถวเพื่อเปลี่ยนหมุด)',
+                        'ตัวอย่างการจับคู่ (พบ ${_orders.length} ออเดอร์ • จับคู่ได้ $matchedCount จุด${autoBookCount > 0 ? ' • ลูกค้าประจำ $autoBookCount' : ''} • แตะแถวเพื่อเปลี่ยนหมุด)',
                         style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.bold,
@@ -431,6 +489,7 @@ class _BatchOrderSheetState extends State<BatchOrderSheet> {
                           matches[i].$1,
                           matches[i].$2,
                           matches[i].$3,
+                          matches[i].$4,
                           selectedClient,
                         ),
                       ],
@@ -456,9 +515,12 @@ class _BatchOrderSheetState extends State<BatchOrderSheet> {
     int? targetIdx,
     DeliveryStop? targetStop,
     ParsedBatchOrder order,
+    SavedCustomer? savedMatch,
     DeliveryClient? selectedClient,
   ) {
     final ok = targetIdx != null && targetStop != null;
+    final autoBook =
+        !ok && savedMatch != null && widget.onAutoMatchedNewStops != null;
     final badgeColor = selectedClient != null
         ? Color(selectedClient.colorValue)
         : AppTheme.primaryPurple;
@@ -470,7 +532,9 @@ class _BatchOrderSheetState extends State<BatchOrderSheet> {
         side: BorderSide(
           color: ok
               ? badgeColor.withAlpha(55)
-              : AppTheme.codAmber.withAlpha(140),
+              : autoBook
+                  ? AppTheme.successEmerald.withAlpha(150)
+                  : AppTheme.codAmber.withAlpha(140),
         ),
       ),
       child: ListTile(
@@ -482,17 +546,32 @@ class _BatchOrderSheetState extends State<BatchOrderSheet> {
           height: 32,
           alignment: Alignment.center,
           decoration: BoxDecoration(
-            color: ok ? badgeColor : AppTheme.codAmber,
+            color: ok
+                ? badgeColor
+                : autoBook
+                    ? AppTheme.successEmerald
+                    : AppTheme.codAmber,
             borderRadius: BorderRadius.circular(10),
           ),
-          child: Text(
-            ok ? '${targetIdx + 1}' : '?',
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 12.5,
-              fontWeight: FontWeight.w800,
-            ),
-          ),
+          child: ok
+              ? Text(
+                  '${targetIdx + 1}',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w800,
+                  ),
+                )
+              : autoBook
+                  ? const Icon(Icons.auto_awesome, color: Colors.white, size: 17)
+                  : const Text(
+                      '?',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
         ),
         title: Text(
           order.title,
@@ -504,7 +583,9 @@ class _BatchOrderSheetState extends State<BatchOrderSheet> {
           [
             ok
                 ? '→ จุดที่ ${targetIdx + 1}${selectedClient != null ? ' (${selectedClient.name})' : ''} (${targetStop.displayTitle})'
-                : '⚠️ แตะเพื่อเลือกจุดที่ต้องการจับคู่',
+                : autoBook
+                    ? '✨ พบพิกัดลูกค้าประจำ "${savedMatch.name}" (จะสร้างหมุดอัตโนมัติ)'
+                    : '⚠️ แตะเพื่อเลือกจุดที่ต้องการจับคู่',
             if (order.hasTimeLimit) '⏰ ${order.timeLimitLabel}',
             if (order.phone.isNotEmpty) '📞 ${order.phone}',
             if (order.codAmount > 0) 'COD ฿${order.codAmount.round()}',
@@ -513,13 +594,17 @@ class _BatchOrderSheetState extends State<BatchOrderSheet> {
           overflow: TextOverflow.ellipsis,
           style: TextStyle(
             fontSize: 11.5,
-            color: ok ? null : Colors.orange.shade800,
+            color: ok
+                ? null
+                : autoBook
+                    ? AppTheme.successEmerald
+                    : Colors.orange.shade800,
           ),
         ),
         trailing: Icon(
           Icons.edit_location_alt_outlined,
           size: 18,
-          color: badgeColor,
+          color: autoBook ? AppTheme.successEmerald : badgeColor,
         ),
       ),
     );

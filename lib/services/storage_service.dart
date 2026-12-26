@@ -13,7 +13,12 @@ class PersistedAppState {
     required this.depotAddress,
     required this.themeMode,
     required this.clients,
+    this.savedCustomers = const [],
     this.activeClientId = '',
+    this.keepScreenOn = false,
+    this.sunlightMode = false,
+    this.voiceAlertEnabled = false,
+    this.routeSortMode = 'nearestFirst',
     this.start,
     this.depot,
   });
@@ -25,7 +30,12 @@ class PersistedAppState {
   final String depotAddress;
   final ThemeMode themeMode;
   final List<DeliveryClient> clients;
+  final List<SavedCustomer> savedCustomers;
   final String activeClientId;
+  final bool keepScreenOn;
+  final bool sunlightMode;
+  final bool voiceAlertEnabled;
+  final String routeSortMode;
   final LatLng? start;
   final LatLng? depot;
 }
@@ -59,6 +69,17 @@ class StorageService {
       final clients = parsedClients.isNotEmpty
           ? parsedClients
           : DeliveryClient.defaultClients();
+      final savedCustomers = (data['savedCustomers'] as List? ?? [])
+          .map((e) {
+            try {
+              return SavedCustomer.fromJson(
+                  Map<String, dynamic>.from(e as Map));
+            } catch (_) {
+              return null;
+            }
+          })
+          .whereType<SavedCustomer>()
+          .toList();
 
       final rawActiveClientId = data['activeClientId'] as String? ?? '';
       final activeClientId = rawActiveClientId.isNotEmpty &&
@@ -87,7 +108,12 @@ class StorageService {
         depotAddress: data['depotAddress'] as String? ?? '',
         themeMode: themeMode,
         clients: clients,
+        savedCustomers: savedCustomers,
         activeClientId: activeClientId,
+        keepScreenOn: data['keepScreenOn'] == true,
+        sunlightMode: data['sunlightMode'] == true,
+        voiceAlertEnabled: data['voiceAlertEnabled'] == true,
+        routeSortMode: data['routeSortMode'] as String? ?? 'nearestFirst',
         start: parsePt(data['start']),
         depot: parsePt(data['depot']),
       );
@@ -105,7 +131,13 @@ class StorageService {
           'stops': state.stops.map((s) => s.toJson()).toList(),
           'history': state.history.map((r) => r.toJson()).toList(),
           'clients': state.clients.map((c) => c.toJson()).toList(),
+          'savedCustomers':
+              state.savedCustomers.map((c) => c.toJson()).toList(),
           'activeClientId': state.activeClientId,
+          'keepScreenOn': state.keepScreenOn,
+          'sunlightMode': state.sunlightMode,
+          'voiceAlertEnabled': state.voiceAlertEnabled,
+          'routeSortMode': state.routeSortMode,
           'vehicle': state.vehicle,
           'returnToDepot': state.returnToDepot,
           'depotAddress': state.depotAddress,

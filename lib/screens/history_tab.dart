@@ -13,6 +13,7 @@ class HistoryTab extends StatefulWidget {
     required this.onReopenUnfinished,
     required this.onUpdateExpenses,
     required this.onUpdateFees,
+    this.onToggleClientSettled,
     required this.onDeleteRound,
     required this.onClearAll,
   });
@@ -27,6 +28,8 @@ class HistoryTab extends StatefulWidget {
     Map<String, double> clientFees,
     double roundFee,
   ) onUpdateFees;
+  final void Function(String roundId, String clientId, bool settled)?
+      onToggleClientSettled;
   final void Function(String roundId) onDeleteRound;
   final VoidCallback onClearAll;
 
@@ -34,8 +37,12 @@ class HistoryTab extends StatefulWidget {
   State<HistoryTab> createState() => _HistoryTabState();
 }
 
+enum _HistoryPeriod { all, today, week }
+
 class _HistoryTabState extends State<HistoryTab> {
   String _selectedClientId = ''; // '' = รวมทุกเจ้า
+  _HistoryPeriod _period = _HistoryPeriod.all;
+  bool _pendingOnly = false;
 
   String _formatDate(DateTime dt) {
     final d = dt.day.toString().padLeft(2, '0');
@@ -572,28 +579,101 @@ class _HistoryTabState extends State<HistoryTab> {
     );
   }
 
+  bool _matchesPeriod(DateTime dt, DateTime now) {
+    return switch (_period) {
+      _HistoryPeriod.all => true,
+      _HistoryPeriod.today =>
+        dt.year == now.year && dt.month == now.month && dt.day == now.day,
+      _HistoryPeriod.week => now.difference(dt).inDays < 7 && !dt.isAfter(now.add(const Duration(days: 1))),
+    };
+  }
+
+  void _toggleSettled(DeliveryRound round, String cid, bool settled) {
+    setState(() {
+      round.clientSettled[cid] = settled;
+    });
+    widget.onToggleClientSettled?.call(round.id, cid, settled);
+  }
+
+  Widget _settlementChip(bool settled, VoidCallback onTap, {bool compact = false}) {
+    final bg = settled
+        ? AppTheme.successEmerald.withAlpha(32)
+        : AppTheme.codAmber.withAlpha(38);
+    final fg = settled ? AppTheme.successEmerald : Colors.amber.shade900;
+    return InkWell(
+      borderRadius: BorderRadius.circular(99),
+      onTap: onTap,
+      child: Container(
+        padding: EdgeInsets.symmetric(
+          horizontal: compact ? 7 : 9,
+          vertical: compact ? 2.5 : 4,
+        ),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(99),
+          border: Border.all(color: fg.withAlpha(140)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              settled ? Icons.check_circle : Icons.schedule,
+              size: compact ? 12 : 14,
+              color: fg,
+            ),
+            const SizedBox(width: 4),
+            Text(
+              settled ? 'เคลียร์แล้ว' : 'รอโอนคืน',
+              style: TextStyle(
+                fontSize: compact ? 10.5 : 11.5,
+                fontWeight: FontWeight.w800,
+                color: fg,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final now = DateTime.now();
     final filterIds = _filterClientIds;
     if (_selectedClientId.isNotEmpty &&
         !filterIds.contains(_selectedClientId)) {
       _selectedClientId = '';
     }
 
-    final visibleHistory = _selectedClientId.isEmpty
-        ? widget.history
-        : widget.history
+    final periodFiltered =
+        widget.history.where((r) => _matchesPeriod(r.finishedAt, now)).toList();
+
+    final clientFiltered = _selectedClientId.isEmpty
+        ? periodFiltered
+        : periodFiltered
             .where((r) => r.hasClient(_selectedClientId))
             .toList();
+
+    final visibleHistory = _pendingOnly
+        ? clientFiltered.where((r) {
+            if (_selectedClientId.isNotEmpty) {
+              return !r.isClientSettled(_selectedClientId);
+            }
+            return !r.isAllSettled;
+          }).toList()
+        : clientFiltered;
 
     double grandCash = 0;
     double grandTransfer = 0;
     double grandFee = 0;
     double grandExpense = 0;
+    double grandPendingRemit = 0;
     int grandDelivered = 0;
+    int pendingRoundsCount = 0;
     final perClientGrandCod = <String, double>{};
     final perClientGrandFee = <String, double>{};
     final perClientGrandDelivered = <String, int>{};
+    final perClientPendingRemit = <String, double>{};
 
     for (final r in visibleHistory) {
       if (_selectedClientId.isEmpty) {
@@ -602,6 +682,8 @@ class _HistoryTabState extends State<HistoryTab> {
         grandFee += r.totalRoundFee;
         grandExpense += r.totalExpenses;
         grandDelivered += r.deliveredCount;
+        grandPendingRemit += r.totalPendingRemit;
+        if (!r.isAllSettled) pendingRoundsCount++;
         for (final cid in r.clientIdsInRound) {
           perClientGrandCod[cid] =
               (perClientGrandCod[cid] ?? 0) + r.codCollectedForClient(cid);
@@ -609,11 +691,15 @@ class _HistoryTabState extends State<HistoryTab> {
               (perClientGrandFee[cid] ?? 0) + r.feeForClient(cid);
           perClientGrandDelivered[cid] = (perClientGrandDelivered[cid] ?? 0) +
               r.deliveredCountForClient(cid);
+          perClientPendingRemit[cid] = (perClientPendingRemit[cid] ?? 0) +
+              r.pendingRemitForClient(cid);
         }
       } else {
         grandCash += r.cashCollectedForClient(_selectedClientId);
         grandTransfer += r.transferCollectedForClient(_selectedClientId);
         grandFee += r.feeForClient(_selectedClientId);
+        grandPendingRemit += r.pendingRemitForClient(_selectedClientId);
+        if (!r.isClientSettled(_selectedClientId)) pendingRoundsCount++;
         if (r.clientIdsInRound.length <= 1) {
           grandExpense += r.totalExpenses;
         }
@@ -694,6 +780,58 @@ class _HistoryTabState extends State<HistoryTab> {
           : ListView(
               padding: const EdgeInsets.all(12),
               children: [
+                // Period & Pending Remittance filter bar
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      ChoiceChip(
+                        label: const Text('ทั้งหมด',
+                            style: TextStyle(fontSize: 12)),
+                        selected: _period == _HistoryPeriod.all,
+                        visualDensity: VisualDensity.compact,
+                        onSelected: (_) =>
+                            setState(() => _period = _HistoryPeriod.all),
+                      ),
+                      const SizedBox(width: 6),
+                      ChoiceChip(
+                        label: const Text('วันนี้',
+                            style: TextStyle(fontSize: 12)),
+                        selected: _period == _HistoryPeriod.today,
+                        visualDensity: VisualDensity.compact,
+                        onSelected: (_) =>
+                            setState(() => _period = _HistoryPeriod.today),
+                      ),
+                      const SizedBox(width: 6),
+                      ChoiceChip(
+                        label: const Text('7 วันล่าสุด',
+                            style: TextStyle(fontSize: 12)),
+                        selected: _period == _HistoryPeriod.week,
+                        visualDensity: VisualDensity.compact,
+                        onSelected: (_) =>
+                            setState(() => _period = _HistoryPeriod.week),
+                      ),
+                      const SizedBox(width: 6),
+                      FilterChip(
+                        avatar: Icon(
+                          Icons.schedule,
+                          size: 14,
+                          color: _pendingOnly
+                              ? Colors.amber.shade900
+                              : Colors.grey,
+                        ),
+                        label: const Text('เฉพาะค้างโอนคืน',
+                            style: TextStyle(fontSize: 12)),
+                        selected: _pendingOnly,
+                        selectedColor: AppTheme.codAmber.withAlpha(55),
+                        visualDensity: VisualDensity.compact,
+                        onSelected: (v) => setState(() => _pendingOnly = v),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 6),
+
                 // Client filter strip
                 if (filterIds.isNotEmpty) ...[
                   SingleChildScrollView(
@@ -702,7 +840,7 @@ class _HistoryTabState extends State<HistoryTab> {
                       children: [
                         ChoiceChip(
                           label: Text(
-                            'รวมทุกเจ้า (${widget.history.length})',
+                            'รวมทุกเจ้า (${periodFiltered.length})',
                             style: const TextStyle(fontSize: 12),
                           ),
                           selected: _selectedClientId.isEmpty,
@@ -713,7 +851,7 @@ class _HistoryTabState extends State<HistoryTab> {
                         ...filterIds.map((cid) {
                           final name = _resolveClientName(cid);
                           final color = _clientColor(cid);
-                          final cnt = widget.history
+                          final cnt = periodFiltered
                               .where((r) => r.hasClient(cid))
                               .length;
                           final selected = _selectedClientId == cid;
@@ -793,7 +931,9 @@ class _HistoryTabState extends State<HistoryTab> {
                             child: Text(
                               selectedClientName != null
                                   ? '${visibleHistory.length} รอบ • $grandDelivered จุด'
-                                  : 'COD Ledger',
+                                  : (pendingRoundsCount > 0
+                                      ? 'ค้างโอน $pendingRoundsCount รอบ'
+                                      : 'เคลียร์ครบแล้ว'),
                               style: const TextStyle(
                                 color: Colors.white,
                                 fontSize: 11,
@@ -837,30 +977,41 @@ class _HistoryTabState extends State<HistoryTab> {
                           ),
                         ],
                       ),
-                      if (grandFee > 0 || grandExpense > 0) ...[
-                        const SizedBox(height: 8),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: _StatPill(
-                                label: '🏦 คืนร้าน (หักค่ารอบ)',
-                                value: '฿${_formatMoney(grandNetToRemit)}',
-                              ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _StatPill(
+                              label: grandPendingRemit != 0
+                                  ? '⏳ ค้างโอนคืนร้าน'
+                                  : '✅ สถานะคืนร้าน',
+                              value: grandPendingRemit != 0
+                                  ? '฿${_formatMoney(grandPendingRemit)}'
+                                  : 'เคลียร์แล้ว',
                             ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: _StatPill(
+                              label: grandFee > 0 || grandExpense > 0
+                                  ? '🏦 คืนร้านรวม'
+                                  : '⛽ ค่าใช้จ่าย',
+                              value: grandFee > 0 || grandExpense > 0
+                                  ? '฿${_formatMoney(grandNetToRemit)}'
+                                  : '฿${_formatMoney(grandExpense)}',
+                            ),
+                          ),
+                          if (grandExpense > 0) ...[
                             const SizedBox(width: 8),
                             Expanded(
                               child: _StatPill(
-                                label: grandExpense > 0
-                                    ? '💼 สุทธิไรเดอร์ (หักจ่าย ฿${_formatMoney(grandExpense)})'
-                                    : '⛽ ค่าใช้จ่าย',
-                                value: grandExpense > 0
-                                    ? '฿${_formatMoney(grandRiderNet)}'
-                                    : '฿${_formatMoney(grandExpense)}',
+                                label: '💼 สุทธิไรเดอร์',
+                                value: '฿${_formatMoney(grandRiderNet)}',
                               ),
                             ),
                           ],
-                        ),
-                      ],
+                        ],
+                      ),
                       if (_selectedClientId.isEmpty &&
                           perClientGrandCod.length > 1) ...[
                         const SizedBox(height: 12),
@@ -888,6 +1039,8 @@ class _HistoryTabState extends State<HistoryTab> {
                                 final del = perClientGrandDelivered[e.key] ?? 0;
                                 final fee = perClientGrandFee[e.key] ?? 0;
                                 final net = e.value - fee;
+                                final pending =
+                                    perClientPendingRemit[e.key] ?? 0;
                                 return Padding(
                                   padding: const EdgeInsets.only(bottom: 4),
                                   child: Row(
@@ -916,9 +1069,11 @@ class _HistoryTabState extends State<HistoryTab> {
                                         ),
                                       ),
                                       Text(
-                                        fee > 0
-                                            ? 'คืน ฿${_formatMoney(net)}'
-                                            : '฿${_formatMoney(e.value)}',
+                                        pending != 0
+                                            ? 'ค้าง ฿${_formatMoney(pending)}'
+                                            : (fee > 0
+                                                ? '✅ ฿${_formatMoney(net)}'
+                                                : '✅ ฿${_formatMoney(e.value)}'),
                                         style: const TextStyle(
                                           fontWeight: FontWeight.w800,
                                           fontSize: 12.5,
@@ -942,7 +1097,11 @@ class _HistoryTabState extends State<HistoryTab> {
                   Padding(
                     padding: const EdgeInsets.all(24),
                     child: Text(
-                      'ยังไม่มีประวัติรอบวิ่งของ "$selectedClientName" ครับ',
+                      _pendingOnly
+                          ? 'ไม่มีรอบที่ค้างโอนคืนร้านแล้วครับ 🎉'
+                          : selectedClientName != null
+                              ? 'ยังไม่มีประวัติรอบวิ่งของ "$selectedClientName" ในช่วงเวลานี้ครับ'
+                              : 'ยังไม่มีประวัติรอบวิ่งในช่วงเวลานี้ครับ',
                       textAlign: TextAlign.center,
                       style: const TextStyle(color: Colors.grey),
                     ),
@@ -972,6 +1131,12 @@ class _HistoryTabState extends State<HistoryTab> {
                     final cidsInRound = round.clientIdsInRound;
                     final isMixedRound =
                         _selectedClientId.isEmpty && cidsInRound.length > 1;
+                    final isRoundSettled = _selectedClientId.isNotEmpty
+                        ? round.isClientSettled(_selectedClientId)
+                        : round.isAllSettled;
+                    final singleSettleCid = _selectedClientId.isNotEmpty
+                        ? _selectedClientId
+                        : (cidsInRound.length == 1 ? cidsInRound.first : null);
 
                     // Badge widget for round header
                     Widget? roundBadge;
@@ -1003,16 +1168,22 @@ class _HistoryTabState extends State<HistoryTab> {
                           height: 40,
                           alignment: Alignment.center,
                           decoration: BoxDecoration(
-                            color: _selectedClientId.isNotEmpty
-                                ? selectedColor.withAlpha(32)
-                                : AppTheme.softPurple,
+                            color: isRoundSettled
+                                ? AppTheme.successEmerald.withAlpha(32)
+                                : (_selectedClientId.isNotEmpty
+                                    ? selectedColor.withAlpha(32)
+                                    : AppTheme.softPurple),
                             borderRadius: BorderRadius.circular(12),
                           ),
                           child: Icon(
-                            Icons.receipt_long_rounded,
-                            color: _selectedClientId.isNotEmpty
-                                ? selectedColor
-                                : AppTheme.primaryPurple,
+                            isRoundSettled
+                                ? Icons.verified_rounded
+                                : Icons.receipt_long_rounded,
+                            color: isRoundSettled
+                                ? AppTheme.successEmerald
+                                : (_selectedClientId.isNotEmpty
+                                    ? selectedColor
+                                    : AppTheme.primaryPurple),
                             size: 20,
                           ),
                         ),
@@ -1033,11 +1204,44 @@ class _HistoryTabState extends State<HistoryTab> {
                             ],
                           ],
                         ),
-                        subtitle: Text(
-                          'ส่งแล้ว $deliveredCount/${scopedStops.length} จุด'
-                          ' • สด ฿${_formatMoney(cashCollected)} | โอน ฿${_formatMoney(transferCollected)}'
-                          '${roundFee > 0 ? '\n🛵 ค่ารอบ -฿${_formatMoney(roundFee)} → 🏦 คืนร้าน ฿${_formatMoney(netToRemit)}' : ''}'
-                          '${(_selectedClientId.isEmpty || cidsInRound.length <= 1) && round.totalExpenses > 0 ? ' • จ่าย ฿${_formatMoney(round.totalExpenses)}' : ''}',
+                        subtitle: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'ส่งแล้ว $deliveredCount/${scopedStops.length} จุด'
+                              ' • สด ฿${_formatMoney(cashCollected)} | โอน ฿${_formatMoney(transferCollected)}'
+                              '${roundFee > 0 ? '\n🛵 ค่ารอบ -฿${_formatMoney(roundFee)} → 🏦 คืนร้าน ฿${_formatMoney(netToRemit)}' : ''}'
+                              '${(_selectedClientId.isEmpty || cidsInRound.length <= 1) && round.totalExpenses > 0 ? ' • จ่าย ฿${_formatMoney(round.totalExpenses)}' : ''}',
+                            ),
+                            const SizedBox(height: 4),
+                            Wrap(
+                              spacing: 6,
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 7, vertical: 1.5),
+                                  decoration: BoxDecoration(
+                                    color: isRoundSettled
+                                        ? AppTheme.successEmerald.withAlpha(28)
+                                        : AppTheme.codAmber.withAlpha(34),
+                                    borderRadius: BorderRadius.circular(99),
+                                  ),
+                                  child: Text(
+                                    isRoundSettled
+                                        ? '✅ โอนคืนร้านครบแล้ว'
+                                        : '⏳ รอเคลียร์ยอดคืนร้าน',
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w800,
+                                      color: isRoundSettled
+                                          ? AppTheme.successEmerald
+                                          : Colors.amber.shade900,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
                         ),
                         trailing: Column(
                           mainAxisAlignment: MainAxisAlignment.center,
@@ -1090,14 +1294,14 @@ class _HistoryTabState extends State<HistoryTab> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   const Text(
-                                    'สรุปยอด COD & ค่ารอบแยกเจ้าในรอบนี้',
+                                    'สรุปยอด COD ค่ารอบ & สถานะโอนคืนแยกเจ้า (แตะป้ายเพื่อติ๊กเคลียร์):',
                                     style: TextStyle(
                                       fontSize: 11.5,
                                       fontWeight: FontWeight.bold,
                                       color: Colors.grey,
                                     ),
                                   ),
-                                  const SizedBox(height: 5),
+                                  const SizedBox(height: 6),
                                   ...cidsInRound.map((cid) {
                                     final name = _resolveClientName(cid, round);
                                     final color = _clientColor(cid);
@@ -1112,30 +1316,45 @@ class _HistoryTabState extends State<HistoryTab> {
                                     final cod = cCash + cTrans;
                                     final cFee = round.feeForClient(cid);
                                     final cNet = cod - cFee;
+                                    final settled = round.isClientSettled(cid);
                                     return Padding(
-                                      padding: const EdgeInsets.only(bottom: 4),
+                                      padding: const EdgeInsets.only(bottom: 6),
                                       child: Row(
                                         children: [
                                           Icon(Icons.circle,
                                               size: 9, color: color),
                                           const SizedBox(width: 6),
                                           Expanded(
-                                            child: Text(
-                                              cFee > 0
-                                                  ? '$name ($del/$cnt • COD ฿${_formatMoney(cod)} - ค่ารอบ ฿${_formatMoney(cFee)})'
-                                                  : '$name ($del/$cnt จุด • สด ${_formatMoney(cCash)} | โอน ${_formatMoney(cTrans)})',
-                                              style: const TextStyle(
-                                                  fontSize: 12),
+                                            child: Column(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              children: [
+                                                Text(
+                                                  cFee > 0
+                                                      ? '$name ($del/$cnt • คืน ฿${_formatMoney(cNet)})'
+                                                      : '$name ($del/$cnt • ฿${_formatMoney(cod)})',
+                                                  style: const TextStyle(
+                                                    fontSize: 12.5,
+                                                    fontWeight: FontWeight.w700,
+                                                  ),
+                                                ),
+                                                if (cFee > 0)
+                                                  Text(
+                                                    'COD ฿${_formatMoney(cod)} - ค่ารอบ ฿${_formatMoney(cFee)}',
+                                                    style: const TextStyle(
+                                                      fontSize: 11,
+                                                      color: Colors.grey,
+                                                    ),
+                                                  ),
+                                              ],
                                             ),
                                           ),
-                                          Text(
-                                            cFee > 0
-                                                ? 'คืน ฿${_formatMoney(cNet)}'
-                                                : '฿${_formatMoney(cod)}',
-                                            style: const TextStyle(
-                                              fontWeight: FontWeight.bold,
-                                              fontSize: 12.5,
-                                            ),
+                                          const SizedBox(width: 6),
+                                          _settlementChip(
+                                            settled,
+                                            () => _toggleSettled(
+                                                round, cid, !settled),
+                                            compact: true,
                                           ),
                                         ],
                                       ),
@@ -1248,6 +1467,33 @@ class _HistoryTabState extends State<HistoryTab> {
                             spacing: 8,
                             runSpacing: 8,
                             children: [
+                              if (singleSettleCid != null)
+                                FilledButton.tonalIcon(
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: isRoundSettled
+                                        ? AppTheme.successEmerald.withAlpha(42)
+                                        : AppTheme.codAmber.withAlpha(55),
+                                    foregroundColor: isRoundSettled
+                                        ? AppTheme.successEmerald
+                                        : Colors.amber.shade900,
+                                  ),
+                                  onPressed: () => _toggleSettled(
+                                    round,
+                                    singleSettleCid,
+                                    !isRoundSettled,
+                                  ),
+                                  icon: Icon(
+                                    isRoundSettled
+                                        ? Icons.check_circle
+                                        : Icons.task_alt,
+                                    size: 18,
+                                  ),
+                                  label: Text(
+                                    isRoundSettled
+                                        ? 'เคลียร์ยอดแล้ว'
+                                        : 'ติ๊กโอนคืนร้านแล้ว',
+                                  ),
+                                ),
                               OutlinedButton.icon(
                                 onPressed: () => _shareSummary(
                                   round,

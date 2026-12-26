@@ -461,10 +461,14 @@ class DeliveryRound {
     this.extraExpense = 0,
     this.roundFee = 0,
     Map<String, double>? clientFees,
+    Map<String, bool>? clientSettled,
     this.clientId = '',
     this.clientName = '',
     this.clientNames = const {},
-  }) : clientFees = clientFees != null ? Map<String, double>.from(clientFees) : {};
+  })  : clientFees =
+            clientFees != null ? Map<String, double>.from(clientFees) : {},
+        clientSettled =
+            clientSettled != null ? Map<String, bool>.from(clientSettled) : {};
 
   final String id;
   final DateTime finishedAt;
@@ -474,6 +478,7 @@ class DeliveryRound {
   double extraExpense;
   double roundFee;
   Map<String, double> clientFees;
+  Map<String, bool> clientSettled;
   final String clientId;
   final String clientName;
   final Map<String, String> clientNames;
@@ -579,6 +584,30 @@ class DeliveryRound {
   double netToRemitForClient(String cid) =>
       codCollectedForClient(cid) - feeForClient(cid);
 
+  bool isClientSettled(String cid) => clientSettled[cid] == true;
+
+  List<String> get unsettledClientIds =>
+      clientIdsInRound.where((cid) => !isClientSettled(cid)).toList();
+
+  bool get isAllSettled {
+    final cids = clientIdsInRound;
+    if (cids.isEmpty) return true;
+    return cids.every(isClientSettled);
+  }
+
+  double pendingRemitForClient(String cid) =>
+      isClientSettled(cid) ? 0.0 : netToRemitForClient(cid);
+
+  double get totalPendingRemit {
+    var sum = 0.0;
+    for (final cid in clientIdsInRound) {
+      if (!isClientSettled(cid)) {
+        sum += netToRemitForClient(cid);
+      }
+    }
+    return sum;
+  }
+
   String resolveClientName(String cid, {Map<String, String>? fallbackNames}) {
     if (cid.isEmpty) return 'ไม่ระบุเจ้า';
     final fromSnapshot = clientNames[cid];
@@ -597,6 +626,7 @@ class DeliveryRound {
         'extraExpense': extraExpense,
         'roundFee': roundFee,
         'clientFees': clientFees,
+        'clientSettled': clientSettled,
         'clientId': clientId,
         'clientName': clientName,
         'clientNames': clientNames,
@@ -619,6 +649,13 @@ class DeliveryRound {
         if (v != null) feesMap[e.key.toString()] = v;
       }
     }
+    final rawSettled = json['clientSettled'];
+    final settledMap = <String, bool>{};
+    if (rawSettled is Map) {
+      for (final e in rawSettled.entries) {
+        if (e.value == true) settledMap[e.key.toString()] = true;
+      }
+    }
     return DeliveryRound(
       id: json['id'] as String,
       finishedAt: DateTime.tryParse(json['finishedAt'] as String? ?? '') ??
@@ -628,6 +665,7 @@ class DeliveryRound {
       extraExpense: (json['extraExpense'] as num?)?.toDouble() ?? 0,
       roundFee: (json['roundFee'] as num?)?.toDouble() ?? 0,
       clientFees: feesMap,
+      clientSettled: settledMap,
       clientId: json['clientId'] as String? ?? '',
       clientName: json['clientName'] as String? ?? '',
       clientNames: namesMap,
@@ -637,4 +675,138 @@ class DeliveryRound {
           .toList(),
     );
   }
+}
+
+/// Regular customer address book entry for automatic phone-to-pin matching.
+class SavedCustomer {
+  SavedCustomer({
+    required this.id,
+    required this.phone,
+    required this.name,
+    this.address = '',
+    required this.lat,
+    required this.lng,
+    this.note = '',
+    this.clientId = '',
+    this.timeConstraintType = DeliveryTimeConstraintType.none,
+    this.timeWindowStart = '',
+    this.timeWindowEnd = '',
+    this.deliveredCount = 1,
+    DateTime? updatedAt,
+  }) : updatedAt = updatedAt ?? DateTime.now();
+
+  final String id;
+  final String phone; // normalized digits (e.g. 0891234567)
+  final String name;
+  final String address;
+  final double lat;
+  final double lng;
+  final String note;
+  final String clientId;
+  final DeliveryTimeConstraintType timeConstraintType;
+  final String timeWindowStart;
+  final String timeWindowEnd;
+  final int deliveredCount;
+  final DateTime updatedAt;
+
+  LatLng get point => LatLng(lat, lng);
+
+  static String normalizePhone(String raw) {
+    var digits = raw.replaceAll(RegExp(r'\D'), '');
+    if (digits.startsWith('66') && digits.length >= 10) {
+      digits = '0${digits.substring(2)}';
+    }
+    return digits;
+  }
+
+  bool get hasTimeLimit => switch (timeConstraintType) {
+        DeliveryTimeConstraintType.none => false,
+        DeliveryTimeConstraintType.before => timeWindowEnd.trim().isNotEmpty,
+        DeliveryTimeConstraintType.after => timeWindowStart.trim().isNotEmpty,
+        DeliveryTimeConstraintType.window =>
+          timeWindowStart.trim().isNotEmpty || timeWindowEnd.trim().isNotEmpty,
+      };
+
+  String get timeLimitLabel {
+    if (!hasTimeLimit) return '';
+    return switch (timeConstraintType) {
+      DeliveryTimeConstraintType.none => '',
+      DeliveryTimeConstraintType.before => 'ก่อน ${timeWindowEnd.trim()}',
+      DeliveryTimeConstraintType.after => 'หลัง ${timeWindowStart.trim()}',
+      DeliveryTimeConstraintType.window =>
+        timeWindowStart.trim().isNotEmpty && timeWindowEnd.trim().isNotEmpty
+            ? '${timeWindowStart.trim()}-${timeWindowEnd.trim()}'
+            : (timeWindowEnd.trim().isNotEmpty
+                ? 'ก่อน ${timeWindowEnd.trim()}'
+                : 'หลัง ${timeWindowStart.trim()}'),
+    };
+  }
+
+  SavedCustomer copyWith({
+    String? id,
+    String? phone,
+    String? name,
+    String? address,
+    double? lat,
+    double? lng,
+    String? note,
+    String? clientId,
+    DeliveryTimeConstraintType? timeConstraintType,
+    String? timeWindowStart,
+    String? timeWindowEnd,
+    int? deliveredCount,
+    DateTime? updatedAt,
+  }) {
+    return SavedCustomer(
+      id: id ?? this.id,
+      phone: phone ?? this.phone,
+      name: name ?? this.name,
+      address: address ?? this.address,
+      lat: lat ?? this.lat,
+      lng: lng ?? this.lng,
+      note: note ?? this.note,
+      clientId: clientId ?? this.clientId,
+      timeConstraintType: timeConstraintType ?? this.timeConstraintType,
+      timeWindowStart: timeWindowStart ?? this.timeWindowStart,
+      timeWindowEnd: timeWindowEnd ?? this.timeWindowEnd,
+      deliveredCount: deliveredCount ?? this.deliveredCount,
+      updatedAt: updatedAt ?? this.updatedAt,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'phone': phone,
+        'name': name,
+        'address': address,
+        'lat': lat,
+        'lng': lng,
+        'note': note,
+        'clientId': clientId,
+        'timeConstraintType': timeConstraintType.name,
+        'timeWindowStart': timeWindowStart,
+        'timeWindowEnd': timeWindowEnd,
+        'deliveredCount': deliveredCount,
+        'updatedAt': updatedAt.toIso8601String(),
+      };
+
+  factory SavedCustomer.fromJson(Map<String, dynamic> json) => SavedCustomer(
+        id: json['id'] as String? ?? 'cust_${DateTime.now().microsecondsSinceEpoch}',
+        phone: normalizePhone(json['phone'] as String? ?? ''),
+        name: json['name'] as String? ?? 'ลูกค้าประจำ',
+        address: json['address'] as String? ?? '',
+        lat: (json['lat'] as num).toDouble(),
+        lng: (json['lng'] as num).toDouble(),
+        note: json['note'] as String? ?? '',
+        clientId: json['clientId'] as String? ?? '',
+        timeConstraintType: DeliveryTimeConstraintType.values.firstWhere(
+          (t) => t.name == json['timeConstraintType'],
+          orElse: () => DeliveryTimeConstraintType.none,
+        ),
+        timeWindowStart: json['timeWindowStart'] as String? ?? '',
+        timeWindowEnd: json['timeWindowEnd'] as String? ?? '',
+        deliveredCount: (json['deliveredCount'] as num?)?.toInt() ?? 1,
+        updatedAt: DateTime.tryParse(json['updatedAt'] as String? ?? '') ??
+            DateTime.now(),
+      );
 }

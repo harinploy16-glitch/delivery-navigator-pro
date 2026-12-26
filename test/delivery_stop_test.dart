@@ -1,8 +1,10 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:delivery_navigator/models/delivery_models.dart';
+import 'package:delivery_navigator/services/intent_bridge.dart';
 import 'package:delivery_navigator/services/link_parser.dart';
 import 'package:delivery_navigator/services/route_optimizer.dart';
+import 'package:delivery_navigator/theme/app_theme.dart';
 
 void main() {
   group('DeliveryStop & DeliveryRound', () {
@@ -463,6 +465,166 @@ void main() {
       expect(result.orderedStops.first.id, 'locked_far');
       expect(result.orderedStops[1].id, 'tail_near');
       expect(result.orderedStops[2].id, 'tail_far');
+    });
+
+    test('nearestFirst guarantees closest stop to origin is placed first and findNearestStop matches it', () {
+      const origin = LatLng(13.7500, 100.5000);
+      final stops = [
+        DeliveryStop(id: 'far', address: 'Far', lat: 13.8500, lng: 100.5000),
+        DeliveryStop(id: 'closest', address: 'Closest', lat: 13.7520, lng: 100.5010),
+        DeliveryStop(id: 'mid', address: 'Mid', lat: 13.7900, lng: 100.5000),
+      ];
+
+      expect(RouteOptimizer.findNearestStop(origin, stops)?.id, 'closest');
+
+      final ordered = RouteOptimizer.optimizeOffline(
+        origin: origin,
+        stops: stops,
+        mode: RouteSortMode.nearestFirst,
+      );
+      expect(ordered.map((s) => s.id).toList(), ['closest', 'mid', 'far']);
+    });
+
+    test('deadlineFirst prioritizes earliest deadline before untimed stops and defers future after-stops', () {
+      const origin = LatLng(13.7500, 100.5000);
+      final ref = DateTime(2026, 12, 26, 11, 0);
+      final stops = [
+        DeliveryStop(
+          id: 'near_untimed',
+          address: 'Near Untimed',
+          lat: 13.7510,
+          lng: 100.5000,
+        ),
+        DeliveryStop(
+          id: 'late_deadline',
+          address: 'Before 15:00',
+          lat: 13.7600,
+          lng: 100.5000,
+          timeConstraintType: DeliveryTimeConstraintType.before,
+          timeWindowEnd: '15:00',
+        ),
+        DeliveryStop(
+          id: 'urgent_deadline',
+          address: 'Before 12:00',
+          lat: 13.7800,
+          lng: 100.5000,
+          timeConstraintType: DeliveryTimeConstraintType.before,
+          timeWindowEnd: '12:00',
+        ),
+        DeliveryStop(
+          id: 'future_after',
+          address: 'After 17:00',
+          lat: 13.7505,
+          lng: 100.5000,
+          timeConstraintType: DeliveryTimeConstraintType.after,
+          timeWindowStart: '17:00',
+        ),
+      ];
+
+      final ordered = RouteOptimizer.optimizeOffline(
+        origin: origin,
+        stops: stops,
+        mode: RouteSortMode.deadlineFirst,
+        now: ref,
+      );
+
+      expect(
+        ordered.map((s) => s.id).toList(),
+        ['urgent_deadline', 'late_deadline', 'near_untimed', 'future_after'],
+      );
+    });
+  });
+
+  group('Settlement Tracking, SavedCustomer & Outdoor Mode', () {
+    test('tracks per-client settlement status and pending remittance in DeliveryRound', () {
+      final round = DeliveryRound(
+        id: 'rd_settle',
+        finishedAt: DateTime(2026, 12, 26, 15, 0),
+        totalDistanceKm: 10,
+        clientFees: {'c1': 50, 'c2': 100},
+        clientSettled: {'c1': true},
+        stops: [
+          DeliveryStop(
+            id: 's1',
+            clientId: 'c1',
+            address: 'A',
+            codAmount: 300,
+            status: StopStatus.delivered,
+          ),
+          DeliveryStop(
+            id: 's2',
+            clientId: 'c2',
+            address: 'B',
+            codAmount: 500,
+            status: StopStatus.delivered,
+          ),
+        ],
+      );
+
+      final restored = DeliveryRound.fromJson(round.toJson());
+      expect(restored.isClientSettled('c1'), isTrue);
+      expect(restored.isClientSettled('c2'), isFalse);
+      expect(restored.isAllSettled, isFalse);
+      expect(restored.pendingRemitForClient('c1'), 0);
+      expect(restored.pendingRemitForClient('c2'), 400);
+      expect(restored.totalPendingRemit, 400);
+
+      restored.clientSettled['c2'] = true;
+      expect(restored.isAllSettled, isTrue);
+      expect(restored.totalPendingRemit, 0);
+    });
+
+    test('normalizes Thai phone numbers and serializes SavedCustomer cleanly', () {
+      expect(SavedCustomer.normalizePhone('+66 89-123-4567'), '0891234567');
+      final customer = SavedCustomer(
+        id: 'cust_1',
+        phone: SavedCustomer.normalizePhone('089-123-4567'),
+        name: 'คุณบี',
+        address: 'ซอยลาดพร้าว 101',
+        lat: 13.7812,
+        lng: 100.6291,
+        note: 'ฝากป้อมยาม',
+        clientId: 'c1',
+        timeConstraintType: DeliveryTimeConstraintType.before,
+        timeWindowEnd: '12:00',
+        deliveredCount: 4,
+      );
+
+      final restored = SavedCustomer.fromJson(customer.toJson());
+      expect(restored.phone, '0891234567');
+      expect(restored.name, 'คุณบี');
+      expect(restored.deliveredCount, 4);
+      expect(restored.hasTimeLimit, isTrue);
+      expect(restored.timeLimitLabel, 'ก่อน 12:00');
+      expect(restored.point.latitude, closeTo(13.7812, 0.0001));
+    });
+
+    test('builds Thai arrival voice announcement and high-contrast sunlight theme', () {
+      final stop = DeliveryStop(
+        id: 'v1',
+        customerName: 'คุณสมชาย',
+        address: 'ซอย 5',
+        codAmount: 250,
+        parcelCount: 2,
+        note: 'ฝากป้อมยาม',
+        timeConstraintType: DeliveryTimeConstraintType.before,
+        timeWindowEnd: '12:00',
+      );
+      final speech = IntentBridge.buildThaiArrivalSpeech(
+        stop,
+        distanceMeters: 75,
+        clientName: 'ปี่เก๋',
+      );
+      expect(speech, contains('อีก 75 เมตร'));
+      expect(speech, contains('คุณสมชาย'));
+      expect(speech, contains('ปี่เก๋'));
+      expect(speech, contains('2 ชิ้น'));
+      expect(speech, contains('250 บาท'));
+      expect(speech, contains('ก่อน 12:00'));
+      expect(speech, contains('ฝากป้อมยาม'));
+
+      final sunTheme = AppTheme.sunlight();
+      expect(sunTheme.scaffoldBackgroundColor.toARGB32(), 0xFFFFFFFF);
     });
   });
 }
