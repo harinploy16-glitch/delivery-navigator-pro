@@ -195,10 +195,11 @@ class _HistoryTabState extends State<HistoryTab> {
         StopStatus.pending => '🔵',
       };
       final tag = isMixed ? '[${_resolveClientName(s.clientId, round)}] ' : '';
+      final timeTag = s.hasTimeLimit ? ' [⏰ ${s.timeLimitLabel}]' : '';
       final payLabel = s.paymentMethod == PaymentMethod.transfer ? 'โอน' : 'สด';
       final codText =
           s.codAmount > 0 ? ' ($payLabel ฿${_formatMoney(s.codAmount)})' : '';
-      lines.add('${i + 1}. $icon $tag${s.displayTitle}$codText');
+      lines.add('${i + 1}. $icon $tag${s.displayTitle}$timeTag$codText');
     }
     return lines.join('\n');
   }
@@ -229,6 +230,10 @@ class _HistoryTabState extends State<HistoryTab> {
         PaymentMethod.transfer => 'โอน',
         PaymentMethod.none => s.codAmount > 0 ? 'เงินสด' : '-',
       };
+      final noteWithTime = [
+        if (s.hasTimeLimit) 'เวลา: ${s.timeLimitLabel}',
+        if (s.note.isNotEmpty) s.note,
+      ].join(' • ');
       buf.writeln([
         '${i + 1}',
         esc(_resolveClientName(s.clientId, round)),
@@ -239,7 +244,7 @@ class _HistoryTabState extends State<HistoryTab> {
         payStr,
         s.codAmount.toStringAsFixed(0),
         '${s.parcelCount}',
-        esc(s.note),
+        esc(noteWithTime),
       ].join(','));
     }
 
@@ -1177,6 +1182,15 @@ class _HistoryTabState extends State<HistoryTab> {
                                           maxLines: 2,
                                           overflow: TextOverflow.ellipsis,
                                         ),
+                                        if (s.hasTimeLimit)
+                                          Text(
+                                            '⏰ ${s.timeLimitLabel}',
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w600,
+                                              color: Colors.amber.shade900,
+                                            ),
+                                          ),
                                         if (isMixedRound)
                                           Text(
                                             _resolveClientName(

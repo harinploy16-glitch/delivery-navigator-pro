@@ -51,6 +51,9 @@ class _StopEditorSheetState extends State<StopEditorSheet> {
   late String _clientId;
   late StopStatus _status;
   late StopPriority _priority;
+  late DeliveryTimeConstraintType _timeConstraintType;
+  String _timeWindowStart = '';
+  String _timeWindowEnd = '';
   String _photoPath = '';
   bool _parsing = false;
   String _parseSummary = '';
@@ -79,6 +82,10 @@ class _StopEditorSheetState extends State<StopEditorSheet> {
         : widget.defaultClientId;
     _status = s?.status ?? StopStatus.pending;
     _priority = s?.priority ?? StopPriority.normal;
+    _timeConstraintType =
+        s?.timeConstraintType ?? DeliveryTimeConstraintType.none;
+    _timeWindowStart = s?.timeWindowStart ?? '';
+    _timeWindowEnd = s?.timeWindowEnd ?? '';
     _photoPath = s?.photoPath ?? '';
   }
 
@@ -99,6 +106,9 @@ class _StopEditorSheetState extends State<StopEditorSheet> {
     final lat = double.tryParse(_latCtrl.text.trim());
     final lng = double.tryParse(_lngCtrl.text.trim());
     final orig = widget.initialStop;
+    final cleanType = _timeConstraintType == DeliveryTimeConstraintType.none
+        ? DeliveryTimeConstraintType.none
+        : _timeConstraintType;
     return DeliveryStop(
       id: orig?.id ?? 'st_${DateTime.now().microsecondsSinceEpoch}',
       clientId: _clientId,
@@ -117,11 +127,47 @@ class _StopEditorSheetState extends State<StopEditorSheet> {
       lng: lng,
       status: _status,
       priority: _priority,
+      timeConstraintType: cleanType,
+      timeWindowStart: cleanType == DeliveryTimeConstraintType.after ||
+              cleanType == DeliveryTimeConstraintType.window
+          ? _timeWindowStart
+          : '',
+      timeWindowEnd: cleanType == DeliveryTimeConstraintType.before ||
+              cleanType == DeliveryTimeConstraintType.window
+          ? _timeWindowEnd
+          : '',
       photoPath: _photoPath,
       completedAt: _status == StopStatus.delivered
           ? (orig?.completedAt ?? DateTime.now())
           : null,
     );
+  }
+
+  Future<void> _pickClockTime({required bool isStart}) async {
+    final currentStr = isStart ? _timeWindowStart : _timeWindowEnd;
+    final parsed = DeliveryStop.parseTimeToday(currentStr, DateTime.now());
+    final initial = parsed != null
+        ? TimeOfDay(hour: parsed.hour, minute: parsed.minute)
+        : TimeOfDay.now();
+
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: initial,
+      builder: (ctx, child) => MediaQuery(
+        data: MediaQuery.of(ctx).copyWith(alwaysUse24HourFormat: true),
+        child: child ?? const SizedBox.shrink(),
+      ),
+    );
+    if (picked == null || !mounted) return;
+    final formatted =
+        '${picked.hour.toString().padLeft(2, '0')}:${picked.minute.toString().padLeft(2, '0')}';
+    setState(() {
+      if (isStart) {
+        _timeWindowStart = formatted;
+      } else {
+        _timeWindowEnd = formatted;
+      }
+    });
   }
 
   void _applyParsedResult(ParsedPinResult parsed, {bool showBanner = true}) {
@@ -142,6 +188,12 @@ class _StopEditorSheetState extends State<StopEditorSheet> {
       if (parsed.codAmount > 0) {
         _codCtrl.text = parsed.codAmount.round().toString();
         found.add('COD ฿${parsed.codAmount.round()}');
+      }
+      if (parsed.hasTimeLimit) {
+        _timeConstraintType = parsed.timeConstraintType;
+        _timeWindowStart = parsed.timeWindowStart;
+        _timeWindowEnd = parsed.timeWindowEnd;
+        found.add('⏰ ${parsed.timeLimitLabel}');
       }
       if (parsed.note.isNotEmpty) {
         _noteCtrl.text = parsed.note;
@@ -503,6 +555,212 @@ class _StopEditorSheetState extends State<StopEditorSheet> {
               },
               icon: const Icon(Icons.add_location_alt_outlined),
               label: const Text('ย้าย/เลือกพิกัดบนแผนที่'),
+            ),
+            const SizedBox(height: 12),
+            // Delivery Time Limit / Window Section
+            Container(
+              padding: const EdgeInsets.all(11),
+              decoration: BoxDecoration(
+                color: _timeConstraintType != DeliveryTimeConstraintType.none
+                    ? AppTheme.codAmber.withAlpha(24)
+                    : cs.surfaceContainerHighest.withAlpha(90),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: _timeConstraintType != DeliveryTimeConstraintType.none
+                      ? AppTheme.codAmber.withAlpha(140)
+                      : Colors.black.withAlpha(18),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Row(
+                    children: [
+                      Icon(Icons.schedule,
+                          size: 17, color: AppTheme.primaryPurple),
+                      SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          'จำกัดเวลาส่งของลูกค้า (บันทึกจำไว้ในออเดอร์)',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      ChoiceChip(
+                        label: const Text('ไม่จำกัด',
+                            style: TextStyle(fontSize: 12)),
+                        selected: _timeConstraintType ==
+                            DeliveryTimeConstraintType.none,
+                        visualDensity: VisualDensity.compact,
+                        onSelected: (_) => setState(() {
+                          _timeConstraintType = DeliveryTimeConstraintType.none;
+                          _timeWindowStart = '';
+                          _timeWindowEnd = '';
+                        }),
+                      ),
+                      ChoiceChip(
+                        label: const Text('ส่งก่อนเวลา',
+                            style: TextStyle(fontSize: 12)),
+                        selected: _timeConstraintType ==
+                            DeliveryTimeConstraintType.before,
+                        visualDensity: VisualDensity.compact,
+                        onSelected: (_) => setState(() {
+                          _timeConstraintType =
+                              DeliveryTimeConstraintType.before;
+                          if (_timeWindowEnd.isEmpty) _timeWindowEnd = '16:00';
+                        }),
+                      ),
+                      ChoiceChip(
+                        label: const Text('ช่วงเวลา',
+                            style: TextStyle(fontSize: 12)),
+                        selected: _timeConstraintType ==
+                            DeliveryTimeConstraintType.window,
+                        visualDensity: VisualDensity.compact,
+                        onSelected: (_) => setState(() {
+                          _timeConstraintType =
+                              DeliveryTimeConstraintType.window;
+                          if (_timeWindowStart.isEmpty) {
+                            _timeWindowStart = '12:00';
+                          }
+                          if (_timeWindowEnd.isEmpty) _timeWindowEnd = '16:00';
+                        }),
+                      ),
+                      ChoiceChip(
+                        label: const Text('ส่งหลังเวลา',
+                            style: TextStyle(fontSize: 12)),
+                        selected: _timeConstraintType ==
+                            DeliveryTimeConstraintType.after,
+                        visualDensity: VisualDensity.compact,
+                        onSelected: (_) => setState(() {
+                          _timeConstraintType =
+                              DeliveryTimeConstraintType.after;
+                          if (_timeWindowStart.isEmpty) {
+                            _timeWindowStart = '17:00';
+                          }
+                        }),
+                      ),
+                    ],
+                  ),
+                  if (_timeConstraintType !=
+                      DeliveryTimeConstraintType.none) ...[
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        if (_timeConstraintType ==
+                                DeliveryTimeConstraintType.after ||
+                            _timeConstraintType ==
+                                DeliveryTimeConstraintType.window)
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: () => _pickClockTime(isStart: true),
+                              icon: const Icon(Icons.access_time, size: 17),
+                              label: Text(
+                                _timeWindowStart.isNotEmpty
+                                    ? 'ตั้งแต่ $_timeWindowStart'
+                                    : 'เลือกเวลาเริ่ม',
+                                style: const TextStyle(fontSize: 12.5),
+                              ),
+                            ),
+                          ),
+                        if (_timeConstraintType ==
+                            DeliveryTimeConstraintType.window)
+                          const Padding(
+                            padding: EdgeInsets.symmetric(horizontal: 6),
+                            child: Text('-',
+                                style: TextStyle(fontWeight: FontWeight.bold)),
+                          ),
+                        if (_timeConstraintType ==
+                                DeliveryTimeConstraintType.before ||
+                            _timeConstraintType ==
+                                DeliveryTimeConstraintType.window)
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: () => _pickClockTime(isStart: false),
+                              icon: const Icon(Icons.timer_outlined, size: 17),
+                              label: Text(
+                                _timeWindowEnd.isNotEmpty
+                                    ? 'ไม่เกิน $_timeWindowEnd'
+                                    : 'เลือกเวลาจำกัด',
+                                style: const TextStyle(fontSize: 12.5),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: [
+                        for (final preset in const [
+                          '12:00',
+                          '14:00',
+                          '15:00',
+                          '16:00',
+                          '17:00',
+                          '18:00',
+                        ])
+                          ActionChip(
+                            label: Text(preset,
+                                style: const TextStyle(fontSize: 11.5)),
+                            visualDensity: VisualDensity.compact,
+                            onPressed: () => setState(() {
+                              if (_timeConstraintType ==
+                                  DeliveryTimeConstraintType.after) {
+                                _timeWindowStart = preset;
+                              } else {
+                                _timeWindowEnd = preset;
+                              }
+                            }),
+                          ),
+                      ],
+                    ),
+                    Builder(
+                      builder: (_) {
+                        final st = _buildCurrentDraft().evaluateTimeLimit();
+                        if (st == null) return const SizedBox.shrink();
+                        final color = switch (st.urgency) {
+                          TimeUrgency.overdue ||
+                          TimeUrgency.urgent =>
+                            AppTheme.urgentRose,
+                          TimeUrgency.soon => Colors.orange.shade800,
+                          TimeUrgency.waiting => Colors.blue.shade700,
+                          TimeUrgency.normal => AppTheme.primaryPurple,
+                        };
+                        return Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: Row(
+                            children: [
+                              Icon(Icons.hourglass_bottom,
+                                  size: 14, color: color),
+                              const SizedBox(width: 4),
+                              Expanded(
+                                child: Text(
+                                  st.label,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                    color: color,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ],
+                ],
+              ),
             ),
             const SizedBox(height: 10),
             const Text(

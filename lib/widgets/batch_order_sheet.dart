@@ -505,6 +505,7 @@ class _BatchOrderSheetState extends State<BatchOrderSheet> {
             ok
                 ? '→ จุดที่ ${targetIdx + 1}${selectedClient != null ? ' (${selectedClient.name})' : ''} (${targetStop.displayTitle})'
                 : '⚠️ แตะเพื่อเลือกจุดที่ต้องการจับคู่',
+            if (order.hasTimeLimit) '⏰ ${order.timeLimitLabel}',
             if (order.phone.isNotEmpty) '📞 ${order.phone}',
             if (order.codAmount > 0) 'COD ฿${order.codAmount.round()}',
           ].join(' • '),

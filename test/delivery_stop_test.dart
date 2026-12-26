@@ -269,6 +269,102 @@ void main() {
       expect(orders[1].title, startsWith('14. '));
       expect(orders[1].phone, '0632644477');
       expect(orders[1].codAmount, 200);
+      expect(orders[1].timeConstraintType, DeliveryTimeConstraintType.before);
+      expect(orders[1].timeWindowEnd, '16:00');
+      expect(orders[1].timeLimitLabel, 'ก่อน 16:00');
+    });
+
+    test('extracts Thai delivery time limits (before, window, after, colloquial) without misparsing coords', () {
+      expect(
+        LinkParser.extractTimeConstraint('ส่งก่อน 15.30 น. ด้วยครับ'),
+        (DeliveryTimeConstraintType.before, '', '15:30'),
+      );
+      expect(
+        LinkParser.extractTimeConstraint('รับช่วง 11.00-12.30 น.'),
+        (DeliveryTimeConstraintType.window, '11:00', '12:30'),
+      );
+      expect(
+        LinkParser.extractTimeConstraint('ส่งหลัง 17:00 นะคะ'),
+        (DeliveryTimeConstraintType.after, '17:00', ''),
+      );
+      expect(
+        LinkParser.extractTimeConstraint('ขอก่อนเที่ยงครับ'),
+        (DeliveryTimeConstraintType.before, '', '12:00'),
+      );
+      expect(
+        LinkParser.extractTimeConstraint('ส่งก่อนบ่าย 4 ครึ่ง'),
+        (DeliveryTimeConstraintType.before, '', '16:30'),
+      );
+      // Must NOT confuse GPS coordinates with a time constraint
+      expect(
+        LinkParser.extractTimeConstraint('13.7563, 100.5018 คุณเอ 0891234567'),
+        (DeliveryTimeConstraintType.none, '', ''),
+      );
+    });
+
+    test('evaluates DeliveryStop time-limit countdown minutes, urgency, ETA risk, and JSON round-trip', () {
+      final stop = DeliveryStop(
+        id: 't1',
+        address: 'รพ.เชียงราย',
+        timeConstraintType: DeliveryTimeConstraintType.before,
+        timeWindowEnd: '16:00',
+        etaMinutes: 25,
+      );
+
+      final restored = DeliveryStop.fromJson(stop.toJson());
+      expect(restored.hasTimeLimit, isTrue);
+      expect(restored.timeConstraintType, DeliveryTimeConstraintType.before);
+      expect(restored.timeWindowEnd, '16:00');
+      expect(restored.timeLimitLabel, 'ก่อน 16:00');
+
+      // 15 minutes left -> urgent & ETA (25m) > 15m -> risky
+      final urgent = restored.evaluateTimeLimit(DateTime(2026, 12, 26, 15, 45));
+      expect(urgent?.urgency, TimeUrgency.urgent);
+      expect(urgent?.minutesRemaining, 15);
+      expect(urgent?.label, contains('เหลือ 15 นาที'));
+      expect(restored.isEtaRisky(DateTime(2026, 12, 26, 15, 45)), isTrue);
+
+      // 45 minutes left -> soon & ETA (25m) <= 45m -> safe
+      final soon = restored.evaluateTimeLimit(DateTime(2026, 12, 26, 15, 15));
+      expect(soon?.urgency, TimeUrgency.soon);
+      expect(soon?.minutesRemaining, 45);
+      expect(restored.isEtaRisky(DateTime(2026, 12, 26, 15, 15)), isFalse);
+
+      // 12 minutes overdue
+      final overdue = restored.evaluateTimeLimit(DateTime(2026, 12, 26, 16, 12));
+      expect(overdue?.urgency, TimeUrgency.overdue);
+      expect(overdue?.minutesRemaining, -12);
+      expect(overdue?.label, contains('เลยกำหนด 12 นาที'));
+
+      // Window waiting before start
+      final windowStop = DeliveryStop(
+        id: 't2',
+        address: 'ออฟฟิศ',
+        timeConstraintType: DeliveryTimeConstraintType.window,
+        timeWindowStart: '13:00',
+        timeWindowEnd: '15:00',
+      );
+      final waiting =
+          windowStop.evaluateTimeLimit(DateTime(2026, 12, 26, 12, 30));
+      expect(waiting?.urgency, TimeUrgency.waiting);
+      expect(waiting?.minutesRemaining, 30);
+      expect(waiting?.label, contains('เปิดส่งอีก 30 นาที'));
+
+      // After time constraint
+      final afterStop = DeliveryStop(
+        id: 't3',
+        address: 'บ้านลูกค้า',
+        timeConstraintType: DeliveryTimeConstraintType.after,
+        timeWindowStart: '17:00',
+      );
+      final waitAfter =
+          afterStop.evaluateTimeLimit(DateTime(2026, 12, 26, 16, 35));
+      expect(waitAfter?.urgency, TimeUrgency.waiting);
+      expect(waitAfter?.minutesRemaining, 25);
+      final readyAfter =
+          afterStop.evaluateTimeLimit(DateTime(2026, 12, 26, 17, 10));
+      expect(readyAfter?.urgency, TimeUrgency.normal);
+      expect(readyAfter?.label, contains('ถึงเวลาส่งแล้ว'));
     });
 
     test('parses varied batch formats (13), #14:, จุดที่ 15 -) and unnumbered multi-line blocks', () {

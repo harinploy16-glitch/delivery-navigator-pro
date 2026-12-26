@@ -100,6 +100,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
   DeliveryStop? _movingStop;
 
   StreamSubscription<Position>? _gpsSub;
+  Timer? _clockTimer;
   double _headingDegrees = 0;
   bool _autoFollowGps = false;
   bool _satelliteMode = false;
@@ -110,6 +111,11 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
   void initState() {
     super.initState();
     _initApp();
+    _clockTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted && _stops.any((s) => s.hasTimeLimit)) {
+        setState(() {});
+      }
+    });
   }
 
   Future<void> _initApp() async {
@@ -121,6 +127,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
 
   @override
   void dispose() {
+    _clockTimer?.cancel();
     _gpsSub?.cancel();
     _mapController.dispose();
     _searchCtrl.dispose();
@@ -395,8 +402,12 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                 codAmount: parsed.codAmount,
                 hasCustomerInfo: parsed.phone.isNotEmpty ||
                     parsed.codAmount > 0 ||
-                    parsed.note.isNotEmpty,
+                    parsed.note.isNotEmpty ||
+                    parsed.hasTimeLimit,
                 note: parsed.note,
+                timeConstraintType: parsed.timeConstraintType,
+                timeWindowStart: parsed.timeWindowStart,
+                timeWindowEnd: parsed.timeWindowEnd,
                 lat: parsed.point!.latitude,
                 lng: parsed.point!.longitude,
               ),
@@ -436,8 +447,12 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
         codAmount: parsed.codAmount,
         hasCustomerInfo: parsed.phone.isNotEmpty ||
             parsed.codAmount > 0 ||
-            parsed.note.isNotEmpty,
+            parsed.note.isNotEmpty ||
+            parsed.hasTimeLimit,
         note: parsed.note,
+        timeConstraintType: parsed.timeConstraintType,
+        timeWindowStart: parsed.timeWindowStart,
+        timeWindowEnd: parsed.timeWindowEnd,
         lat: parsed.point?.latitude,
         lng: parsed.point?.longitude,
       );
@@ -913,6 +928,11 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
         if (order.phone.isNotEmpty) s.phone = order.phone;
         s.codAmount = order.codAmount;
         if (order.note.isNotEmpty) s.note = order.note;
+        if (order.hasTimeLimit) {
+          s.timeConstraintType = order.timeConstraintType;
+          s.timeWindowStart = order.timeWindowStart;
+          s.timeWindowEnd = order.timeWindowEnd;
+        }
         s.hasCustomerInfo = true;
         updatedCount++;
       }
@@ -1306,13 +1326,28 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                   ],
                 ],
               ),
-              subtitle: Text(
-                [
-                  if (stop.phone.isNotEmpty) 'โทร: ${stop.phone}',
-                  if (stop.codAmount > 0)
-                    'COD: ฿${_formatMoney(stop.codAmount)}',
-                  if (stop.note.isNotEmpty) stop.note,
-                ].join(' • '),
+              subtitle: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (stop.hasTimeLimit) ...[
+                    const SizedBox(height: 4),
+                    _buildTimeLimitBadge(stop),
+                  ],
+                  if (stop.phone.isNotEmpty ||
+                      stop.codAmount > 0 ||
+                      stop.note.isNotEmpty) ...[
+                    const SizedBox(height: 3),
+                    Text(
+                      [
+                        if (stop.phone.isNotEmpty) 'โทร: ${stop.phone}',
+                        if (stop.codAmount > 0)
+                          'COD: ฿${_formatMoney(stop.codAmount)}',
+                        if (stop.note.isNotEmpty) stop.note,
+                      ].join(' • '),
+                    ),
+                  ],
+                ],
               ),
             ),
             const Divider(height: 1),
@@ -1801,6 +1836,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
   List<DeliveryStop> get _filteredStops {
     final scoped = _clientScopedStops;
     return switch (_filter) {
+      'timed' => scoped.where((s) => s.hasTimeLimit).toList(),
       'pending' => scoped.where((s) => s.status == StopStatus.pending).toList(),
       'delivered' =>
         scoped.where((s) => s.status == StopStatus.delivered).toList(),
@@ -1810,6 +1846,102 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
           .toList(),
       _ => scoped,
     };
+  }
+
+  (DeliveryStop, TimeLimitStatus)? _mostUrgentTimedStop(
+      List<DeliveryStop> stops) {
+    (DeliveryStop, TimeLimitStatus)? best;
+    for (final s in stops) {
+      if (s.status != StopStatus.pending && s.status != StopStatus.deferred) {
+        continue;
+      }
+      final st = s.evaluateTimeLimit();
+      if (st == null) continue;
+      if (st.urgency != TimeUrgency.overdue &&
+          st.urgency != TimeUrgency.urgent) {
+        continue;
+      }
+      if (best == null || st.minutesRemaining < best.$2.minutesRemaining) {
+        best = (s, st);
+      }
+    }
+    return best;
+  }
+
+  Widget _buildTimeLimitBadge(DeliveryStop stop) {
+    if (!stop.hasTimeLimit) return const SizedBox.shrink();
+    final isDone =
+        stop.status == StopStatus.delivered || stop.status == StopStatus.failed;
+    final st = isDone ? null : stop.evaluateTimeLimit();
+    final riskyEta = !isDone && stop.isEtaRisky();
+
+    final Color fg;
+    final Color bg;
+    final IconData icon;
+    final String text;
+
+    if (isDone || st == null) {
+      fg = Colors.grey.shade700;
+      bg = Colors.grey.withAlpha(28);
+      icon = Icons.schedule;
+      text = 'จำกัดเวลา: ${stop.timeLimitLabel}';
+    } else {
+      switch (st.urgency) {
+        case TimeUrgency.overdue:
+          fg = Colors.white;
+          bg = AppTheme.urgentRose;
+          icon = Icons.alarm_off;
+        case TimeUrgency.urgent:
+          fg = Colors.white;
+          bg = AppTheme.urgentRose;
+          icon = Icons.alarm_on;
+        case TimeUrgency.soon:
+          fg = Colors.orange.shade900;
+          bg = AppTheme.codAmber.withAlpha(48);
+          icon = Icons.hourglass_bottom;
+        case TimeUrgency.waiting:
+          fg = Colors.blue.shade800;
+          bg = Colors.blue.withAlpha(32);
+          icon = Icons.schedule;
+        case TimeUrgency.normal:
+          fg = AppTheme.primaryPurple;
+          bg = AppTheme.primaryPurple.withAlpha(26);
+          icon = Icons.schedule;
+      }
+      text = riskyEta
+          ? '${st.label} • ⚠️ ETA ~${stop.etaMinutes}น.'
+          : st.label;
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: fg == Colors.white ? bg : fg.withAlpha(110),
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 13, color: fg),
+          const SizedBox(width: 4),
+          Flexible(
+            child: Text(
+              text,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w800,
+                color: fg,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   Color _statusColor(StopStatus s) => switch (s) {
@@ -1946,6 +2078,14 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
         statusOverlayBg = AppTheme.codAmber;
       }
 
+      final activeTimeSt = (stop.status == StopStatus.pending ||
+              stop.status == StopStatus.deferred)
+          ? stop.evaluateTimeLimit()
+          : null;
+      final isUrgentPin = activeTimeSt != null &&
+          (activeTimeSt.urgency == TimeUrgency.overdue ||
+              activeTimeSt.urgency == TimeUrgency.urgent);
+
       final diameter = unpaired ? 38.0 : 34.0;
       markers.add(
         Marker(
@@ -1966,8 +2106,12 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                     color: pinColor,
                     shape: BoxShape.circle,
                     border: Border.all(
-                      color: unpaired ? Colors.amberAccent : Colors.white,
-                      width: unpaired ? 3.5 : 2.5,
+                      color: isUrgentPin
+                          ? AppTheme.urgentRose
+                          : unpaired
+                              ? Colors.amberAccent
+                              : Colors.white,
+                      width: (unpaired || isUrgentPin) ? 3.5 : 2.5,
                     ),
                     boxShadow: unpaired
                         ? const [
@@ -2004,6 +2148,27 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                       ),
                       child: Icon(
                         statusOverlayIcon,
+                        size: 10,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                if (activeTimeSt != null)
+                  Positioned(
+                    right: 0,
+                    bottom: 0,
+                    child: Container(
+                      width: 16,
+                      height: 16,
+                      decoration: BoxDecoration(
+                        color: isUrgentPin
+                            ? AppTheme.urgentRose
+                            : AppTheme.codAmber,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: Colors.white, width: 1.5),
+                      ),
+                      child: const Icon(
+                        Icons.schedule,
                         size: 10,
                         color: Colors.white,
                       ),
@@ -2459,6 +2624,56 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                       ),
                     ),
                   ),
+
+                Builder(
+                  builder: (_) {
+                    if (_pickTarget != _PickTarget.none) {
+                      return const SizedBox.shrink();
+                    }
+                    final urgent = _mostUrgentTimedStop(scopedStops);
+                    if (urgent == null) return const SizedBox.shrink();
+                    final (uStop, uStatus) = urgent;
+                    return Card(
+                      margin: const EdgeInsets.only(top: 6),
+                      color: AppTheme.urgentRose,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 6),
+                        child: Row(
+                          children: [
+                            const Icon(Icons.alarm_on,
+                                color: Colors.white, size: 18),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                '${uStop.displayTitle} • ${uStatus.label}',
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            FilledButton(
+                              style: FilledButton.styleFrom(
+                                backgroundColor: Colors.white,
+                                foregroundColor: AppTheme.urgentRose,
+                                minimumSize: const Size(0, 32),
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 10),
+                              ),
+                              onPressed: () => _navigateSingle(uStop),
+                              child: const Text('นำทาง'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
 
                 if (_pickTarget == _PickTarget.none &&
                     scopedStops.any(_isUnpairedPin))
@@ -3047,8 +3262,12 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                                             fontWeight: FontWeight.w900,
                                           ),
                                         ),
+                                        if (nextStop.hasTimeLimit) ...[
+                                          const SizedBox(height: 5),
+                                          _buildTimeLimitBadge(nextStop),
+                                        ],
                                         if (nextStop.note.isNotEmpty) ...[
-                                          const SizedBox(height: 2),
+                                          const SizedBox(height: 3),
                                           Text(
                                             nextStop.note,
                                             maxLines: 1,
@@ -3139,6 +3358,13 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                                 children: [
                                   _filterChip('all',
                                       'ทั้งหมด (${scopedStops.length})'),
+                                  if (scopedStops.any((s) => s.hasTimeLimit)) ...[
+                                    const SizedBox(width: 6),
+                                    _filterChip(
+                                      'timed',
+                                      '⏰ จำกัดเวลา (${scopedStops.where((s) => s.hasTimeLimit).length})',
+                                    ),
+                                  ],
                                   const SizedBox(width: 6),
                                   _filterChip(
                                     'pending',
@@ -3364,6 +3590,14 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     }
 
     final unpaired = _isUnpairedPin(stop);
+    final timeStatus = (stop.status == StopStatus.pending ||
+            stop.status == StopStatus.deferred)
+        ? stop.evaluateTimeLimit()
+        : null;
+    final isUrgentTime = timeStatus != null &&
+        (timeStatus.urgency == TimeUrgency.overdue ||
+            timeStatus.urgency == TimeUrgency.urgent);
+
     return Container(
       key: ValueKey(stop.id),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
@@ -3372,10 +3606,12 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(16),
           side: BorderSide(
-            color: unpaired
-                ? AppTheme.codAmber.withAlpha(170)
-                : Colors.black.withAlpha(12),
-            width: unpaired ? 1.4 : 1,
+            color: isUrgentTime
+                ? AppTheme.urgentRose.withAlpha(185)
+                : unpaired
+                    ? AppTheme.codAmber.withAlpha(170)
+                    : Colors.black.withAlpha(12),
+            width: (isUrgentTime || unpaired) ? 1.5 : 1,
           ),
         ),
         child: ListTile(
@@ -3448,11 +3684,22 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
               ],
             ],
           ),
-          subtitle: Text(
-            '${subtitleParts.join(' • ')}${stop.note.isNotEmpty ? '\n${stop.note}' : ''}',
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 12),
+          subtitle: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (stop.hasTimeLimit) ...[
+                const SizedBox(height: 3),
+                _buildTimeLimitBadge(stop),
+              ],
+              const SizedBox(height: 2),
+              Text(
+                '${subtitleParts.join(' • ')}${stop.note.isNotEmpty ? '\n${stop.note}' : ''}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12),
+              ),
+            ],
           ),
           onTap: () => _showStopMenu(stop),
           trailing: Row(

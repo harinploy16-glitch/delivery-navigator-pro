@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
+import '../models/delivery_models.dart';
 
 class ParsedPinResult {
   ParsedPinResult({
@@ -12,6 +13,9 @@ class ParsedPinResult {
     this.codAmount = 0,
     this.note = '',
     this.sourceUrl = '',
+    this.timeConstraintType = DeliveryTimeConstraintType.none,
+    this.timeWindowStart = '',
+    this.timeWindowEnd = '',
   });
 
   final LatLng? point;
@@ -21,6 +25,19 @@ class ParsedPinResult {
   final double codAmount;
   final String note;
   final String sourceUrl;
+  final DeliveryTimeConstraintType timeConstraintType;
+  final String timeWindowStart;
+  final String timeWindowEnd;
+
+  bool get hasTimeLimit => timeConstraintType != DeliveryTimeConstraintType.none;
+
+  String get timeLimitLabel => DeliveryStop(
+        id: '',
+        address: '',
+        timeConstraintType: timeConstraintType,
+        timeWindowStart: timeWindowStart,
+        timeWindowEnd: timeWindowEnd,
+      ).timeLimitLabel;
 }
 
 class PlaceSearchHit {
@@ -43,6 +60,9 @@ class ParsedBatchOrder {
     this.note = '',
     this.phone = '',
     this.codAmount = 0,
+    this.timeConstraintType = DeliveryTimeConstraintType.none,
+    this.timeWindowStart = '',
+    this.timeWindowEnd = '',
   });
 
   final int? orderNumber;
@@ -51,6 +71,19 @@ class ParsedBatchOrder {
   final String note;
   final String phone;
   final double codAmount;
+  final DeliveryTimeConstraintType timeConstraintType;
+  final String timeWindowStart;
+  final String timeWindowEnd;
+
+  bool get hasTimeLimit => timeConstraintType != DeliveryTimeConstraintType.none;
+
+  String get timeLimitLabel => DeliveryStop(
+        id: '',
+        address: '',
+        timeConstraintType: timeConstraintType,
+        timeWindowStart: timeWindowStart,
+        timeWindowEnd: timeWindowEnd,
+      ).timeLimitLabel;
 }
 
 /// Parses location links & chat messages from Facebook, Messenger, Google Maps,
@@ -197,6 +230,117 @@ class LinkParser {
     return 0;
   }
 
+  static String _fmtHhMm(int hour, int minute) {
+    final h = hour.clamp(0, 23).toString().padLeft(2, '0');
+    final m = minute.clamp(0, 59).toString().padLeft(2, '0');
+    return '$h:$m';
+  }
+
+  /// Extracts delivery time restrictions from Thai chat messages, e.g.:
+  /// - "11.00-12.00", "ช่วง 13:00 ถึง 15:30" -> window
+  /// - "ลคขอก่อน16.00", "ไม่เกิน 17:30 น.", "ก่อนเที่ยง", "ก่อนบ่าย 4" -> before
+  /// - "หลัง 17.00", "ตั้งแต่ 18:00", "หลังเที่ยง" -> after
+  static (DeliveryTimeConstraintType, String, String) extractTimeConstraint(
+      String text) {
+    final norm = normalizeThaiDigits(text)
+        .replaceAll(_urlRegex, ' ')
+        .replaceAll(_geoRegex, ' ')
+        .replaceAll(_rawCoordRegex, ' ');
+
+    // 1. Explicit time range / window: "11.00-12.00" or "13:00 ถึง 15:30"
+    final windowRe = RegExp(
+      r'(?:ช่วง|เวลา|รับ|ส่ง)?\s*(?<!\d)([01]?\d|2[0-3])[:.]([0-5]\d)(?:\s*น\.?)?\s*(?:-|–|~|ถึง)\s*([01]?\d|2[0-3])[:.]([0-5]\d)(?:\s*น\.?)?(?!\d)',
+    );
+    final wm = windowRe.firstMatch(norm);
+    if (wm != null) {
+      final sh = int.parse(wm.group(1)!);
+      final sm = int.parse(wm.group(2)!);
+      final eh = int.parse(wm.group(3)!);
+      final em = int.parse(wm.group(4)!);
+      return (
+        DeliveryTimeConstraintType.window,
+        _fmtHhMm(sh, sm),
+        _fmtHhMm(eh, em),
+      );
+    }
+
+    // 2. Before deadline: "ก่อน 16.00", "ลคขอก่อน16:00", "ไม่เกิน 17.30", "ภายใน 14.00"
+    final beforeRe = RegExp(
+      r'(?:ก่อนเวลา|ก่อน|ไม่เกิน|ห้ามเกิน|ภายใน)\s*([01]?\d|2[0-3])[:.]([0-5]\d)(?:\s*น\.?)?(?!\d)',
+    );
+    final bm = beforeRe.firstMatch(norm);
+    if (bm != null) {
+      return (
+        DeliveryTimeConstraintType.before,
+        '',
+        _fmtHhMm(int.parse(bm.group(1)!), int.parse(bm.group(2)!)),
+      );
+    }
+
+    // Before Thai colloquial: "ก่อนเที่ยง", "ก่อนบ่าย 4", "ก่อน 5 โมงเย็น", "ก่อน 2 ทุ่ม"
+    if (RegExp(r'(?:ก่อน|ไม่เกิน)\s*เที่ยง').hasMatch(norm)) {
+      return (DeliveryTimeConstraintType.before, '', '12:00');
+    }
+    final beforePm = RegExp(
+      r'(?:ก่อน|ไม่เกิน)\s*บ่าย\s*([1-5])(?:\s*โมง)?(\s*ครึ่ง)?',
+    ).firstMatch(norm);
+    if (beforePm != null) {
+      final h = 12 + int.parse(beforePm.group(1)!);
+      final m = beforePm.group(2) != null ? 30 : 0;
+      return (DeliveryTimeConstraintType.before, '', _fmtHhMm(h, m));
+    }
+    final beforeEvening = RegExp(
+      r'(?:ก่อน|ไม่เกิน)\s*([1-6])\s*โมงเย็น(\s*ครึ่ง)?',
+    ).firstMatch(norm);
+    if (beforeEvening != null) {
+      final h = 12 + int.parse(beforeEvening.group(1)!);
+      final m = beforeEvening.group(2) != null ? 30 : 0;
+      return (DeliveryTimeConstraintType.before, '', _fmtHhMm(h, m));
+    }
+    final beforeNight = RegExp(
+      r'(?:ก่อน|ไม่เกิน)\s*([1-5])\s*ทุ่ม(\s*ครึ่ง)?',
+    ).firstMatch(norm);
+    if (beforeNight != null) {
+      final h = 18 + int.parse(beforeNight.group(1)!);
+      final m = beforeNight.group(2) != null ? 30 : 0;
+      return (DeliveryTimeConstraintType.before, '', _fmtHhMm(h, m));
+    }
+
+    // 3. After time: "หลัง 17.00", "ตั้งแต่ 18:00 น."
+    final afterRe = RegExp(
+      r'(?:หลังเวลา|หลัง|ตั้งแต่|เริ่มรับ|รับหลัง|ส่งหลัง)\s*([01]?\d|2[0-3])[:.]([0-5]\d)(?:\s*น\.?)?(?!\d)',
+    );
+    final am = afterRe.firstMatch(norm);
+    if (am != null) {
+      return (
+        DeliveryTimeConstraintType.after,
+        _fmtHhMm(int.parse(am.group(1)!), int.parse(am.group(2)!)),
+        '',
+      );
+    }
+    if (RegExp(r'(?:หลัง|ตั้งแต่)\s*เที่ยง').hasMatch(norm)) {
+      return (DeliveryTimeConstraintType.after, '12:00', '');
+    }
+    final afterPm = RegExp(
+      r'(?:หลัง|ตั้งแต่)\s*บ่าย\s*([1-5])(?:\s*โมง)?(\s*ครึ่ง)?',
+    ).firstMatch(norm);
+    if (afterPm != null) {
+      final h = 12 + int.parse(afterPm.group(1)!);
+      final m = afterPm.group(2) != null ? 30 : 0;
+      return (DeliveryTimeConstraintType.after, _fmtHhMm(h, m), '');
+    }
+    final afterEvening = RegExp(
+      r'(?:หลัง|ตั้งแต่)\s*([1-6])\s*โมงเย็น(\s*ครึ่ง)?',
+    ).firstMatch(norm);
+    if (afterEvening != null) {
+      final h = 12 + int.parse(afterEvening.group(1)!);
+      final m = afterEvening.group(2) != null ? 30 : 0;
+      return (DeliveryTimeConstraintType.after, _fmtHhMm(h, m), '');
+    }
+
+    return (DeliveryTimeConstraintType.none, '', '');
+  }
+
   static String unwrapFacebookRedirect(String url) {
     try {
       final uri = Uri.parse(url);
@@ -274,6 +418,7 @@ class LinkParser {
     final text = rawInput.trim();
     final phone = extractPhone(text);
     final cod = extractCod(text);
+    final (timeType, timeStart, timeEnd) = extractTimeConstraint(text);
     LatLng? point;
     var placeName = '';
     var sourceUrl = '';
@@ -320,6 +465,9 @@ class LinkParser {
       codAmount: cod,
       note: '',
       sourceUrl: sourceUrl,
+      timeConstraintType: timeType,
+      timeWindowStart: timeStart,
+      timeWindowEnd: timeEnd,
     );
   }
 
@@ -434,6 +582,9 @@ class LinkParser {
       codAmount: base.codAmount,
       note: '',
       sourceUrl: sourceUrl,
+      timeConstraintType: base.timeConstraintType,
+      timeWindowStart: base.timeWindowStart,
+      timeWindowEnd: base.timeWindowEnd,
     );
   }
 
@@ -688,6 +839,7 @@ class LinkParser {
   static ParsedBatchOrder _buildBatchOrder(int? orderNum, String blockText) {
     final phone = extractPhone(blockText);
     final cod = extractCod(blockText);
+    final (timeType, timeStart, timeEnd) = extractTimeConstraint(blockText);
 
     // Clean phone, explicit COD tags, URLs, and standalone trailing price line
     var cleaned = blockText
@@ -742,6 +894,9 @@ class LinkParser {
       note: restNote,
       phone: phone,
       codAmount: cod,
+      timeConstraintType: timeType,
+      timeWindowStart: timeStart,
+      timeWindowEnd: timeEnd,
     );
   }
 }

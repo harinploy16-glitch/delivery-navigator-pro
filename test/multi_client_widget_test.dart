@@ -153,6 +153,18 @@ void main() {
     await tester.tap(find.text('ปี่ส้ม'));
     await tester.pumpAndSettle();
 
+    final beforeChip = find.text('ส่งก่อนเวลา');
+    await tester.ensureVisible(beforeChip);
+    await tester.pumpAndSettle();
+    await tester.tap(beforeChip);
+    await tester.pumpAndSettle();
+
+    final preset17 = find.text('17:00');
+    await tester.ensureVisible(preset17);
+    await tester.pumpAndSettle();
+    await tester.tap(preset17);
+    await tester.pumpAndSettle();
+
     final saveBtn = find.text('บันทึกจุดส่ง');
     await tester.ensureVisible(saveBtn);
     await tester.pumpAndSettle();
@@ -164,6 +176,8 @@ void main() {
     expect(result!.stop!.parcelCount, 3);
     expect(result!.stop!.lockedOrder, isTrue);
     expect(result!.stop!.paymentMethod, PaymentMethod.transfer);
+    expect(result!.stop!.timeConstraintType, DeliveryTimeConstraintType.before);
+    expect(result!.stop!.timeWindowEnd, '17:00');
   });
 
   testWidgets('HistoryTab filters rounds, deducts custom fees per client, and updates fees',

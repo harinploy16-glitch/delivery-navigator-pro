@@ -8,6 +8,27 @@ enum PaymentMethod { none, cash, transfer }
 
 enum ClientFeeType { perStop, flatRound }
 
+enum DeliveryTimeConstraintType { none, before, after, window }
+
+enum TimeUrgency { normal, soon, urgent, overdue, waiting }
+
+class TimeLimitStatus {
+  const TimeLimitStatus({
+    required this.urgency,
+    required this.minutesRemaining,
+    required this.label,
+    required this.shortLabel,
+  });
+
+  final TimeUrgency urgency;
+
+  /// Minutes until the relevant boundary (deadline for before/window, start for after/waiting).
+  /// Negative values indicate minutes overdue past the deadline.
+  final int minutesRemaining;
+  final String label;
+  final String shortLabel;
+}
+
 class DeliveryClient {
   DeliveryClient({
     required this.id,
@@ -118,6 +139,9 @@ class DeliveryStop {
     this.lng,
     this.status = StopStatus.pending,
     this.priority = StopPriority.normal,
+    this.timeConstraintType = DeliveryTimeConstraintType.none,
+    this.timeWindowStart = '',
+    this.timeWindowEnd = '',
     this.photoPath = '',
     this.completedAt,
     this.etaMinutes,
@@ -139,6 +163,9 @@ class DeliveryStop {
   double? lng;
   StopStatus status;
   StopPriority priority;
+  DeliveryTimeConstraintType timeConstraintType;
+  String timeWindowStart; // "HH:mm"
+  String timeWindowEnd; // "HH:mm"
   String photoPath;
   DateTime? completedAt;
   int? etaMinutes;
@@ -153,6 +180,158 @@ class DeliveryStop {
       return 'พิกัด ${lat!.toStringAsFixed(4)}, ${lng!.toStringAsFixed(4)}';
     }
     return 'จุดส่งใหม่';
+  }
+
+  bool get hasTimeLimit => switch (timeConstraintType) {
+        DeliveryTimeConstraintType.none => false,
+        DeliveryTimeConstraintType.before => timeWindowEnd.trim().isNotEmpty,
+        DeliveryTimeConstraintType.after => timeWindowStart.trim().isNotEmpty,
+        DeliveryTimeConstraintType.window =>
+          timeWindowStart.trim().isNotEmpty || timeWindowEnd.trim().isNotEmpty,
+      };
+
+  String get timeLimitLabel {
+    if (!hasTimeLimit) return '';
+    return switch (timeConstraintType) {
+      DeliveryTimeConstraintType.none => '',
+      DeliveryTimeConstraintType.before => 'ก่อน ${timeWindowEnd.trim()}',
+      DeliveryTimeConstraintType.after => 'หลัง ${timeWindowStart.trim()}',
+      DeliveryTimeConstraintType.window =>
+        timeWindowStart.trim().isNotEmpty && timeWindowEnd.trim().isNotEmpty
+            ? '${timeWindowStart.trim()}-${timeWindowEnd.trim()}'
+            : (timeWindowEnd.trim().isNotEmpty
+                ? 'ก่อน ${timeWindowEnd.trim()}'
+                : 'หลัง ${timeWindowStart.trim()}'),
+    };
+  }
+
+  static DateTime? parseTimeToday(String hhmm, DateTime now) {
+    final m = RegExp(r'^(\d{1,2}):(\d{2})$').firstMatch(hhmm.trim());
+    if (m == null) return null;
+    final h = int.tryParse(m.group(1)!);
+    final min = int.tryParse(m.group(2)!);
+    if (h == null || min == null || h < 0 || h > 23 || min < 0 || min > 59) {
+      return null;
+    }
+    return DateTime(now.year, now.month, now.day, h, min);
+  }
+
+  static String formatMinutesThai(int absMinutes, {bool compact = false}) {
+    if (absMinutes <= 0) return compact ? '0 น.' : '0 นาที';
+    final h = absMinutes ~/ 60;
+    final m = absMinutes % 60;
+    if (h == 0) {
+      return compact ? '$m น.' : '$m นาที';
+    }
+    if (m == 0) {
+      return '$h ชม.';
+    }
+    return compact ? '$h ชม. $m น.' : '$h ชม. $m นาที';
+  }
+
+  /// Evaluates live remaining minutes and urgency against [now].
+  TimeLimitStatus? evaluateTimeLimit([DateTime? now]) {
+    if (!hasTimeLimit) return null;
+    final ref = now ?? DateTime.now();
+    final startDt = parseTimeToday(timeWindowStart, ref);
+    final endDt = parseTimeToday(timeWindowEnd, ref);
+
+    int diffMinutes(DateTime target) {
+      final sec = target.difference(ref).inSeconds;
+      if (sec >= 0) return (sec / 60.0).ceil();
+      return -((-sec) / 60.0).ceil();
+    }
+
+    if (timeConstraintType == DeliveryTimeConstraintType.after) {
+      if (startDt == null) return null;
+      final mins = diffMinutes(startDt);
+      if (mins > 0) {
+        return TimeLimitStatus(
+          urgency: TimeUrgency.waiting,
+          minutesRemaining: mins,
+          label: 'ส่งได้อีก ${formatMinutesThai(mins)} ($timeLimitLabel)',
+          shortLabel: 'รอ ${formatMinutesThai(mins, compact: true)}',
+        );
+      }
+      return TimeLimitStatus(
+        urgency: TimeUrgency.normal,
+        minutesRemaining: 0,
+        label: 'ถึงเวลาส่งแล้ว ($timeLimitLabel)',
+        shortLabel: 'ส่งได้แล้ว',
+      );
+    }
+
+    // Window: check if before opening time first
+    if (timeConstraintType == DeliveryTimeConstraintType.window &&
+        startDt != null &&
+        ref.isBefore(startDt)) {
+      final minsToStart = diffMinutes(startDt);
+      return TimeLimitStatus(
+        urgency: TimeUrgency.waiting,
+        minutesRemaining: minsToStart,
+        label: 'เปิดส่งอีก ${formatMinutesThai(minsToStart)} ($timeLimitLabel)',
+        shortLabel: 'รอ ${formatMinutesThai(minsToStart, compact: true)}',
+      );
+    }
+
+    // Deadline check (before or window with end time)
+    if (endDt != null) {
+      final mins = diffMinutes(endDt);
+      if (mins < 0) {
+        final lateMins = -mins;
+        return TimeLimitStatus(
+          urgency: TimeUrgency.overdue,
+          minutesRemaining: mins,
+          label: 'เลยกำหนด ${formatMinutesThai(lateMins)} ($timeLimitLabel)',
+          shortLabel: 'เลย ${formatMinutesThai(lateMins, compact: true)}',
+        );
+      }
+      if (mins == 0) {
+        return TimeLimitStatus(
+          urgency: TimeUrgency.urgent,
+          minutesRemaining: 0,
+          label: 'ครบกำหนดแล้ว! ($timeLimitLabel)',
+          shortLabel: 'ครบกำหนด!',
+        );
+      }
+      if (mins <= 20) {
+        return TimeLimitStatus(
+          urgency: TimeUrgency.urgent,
+          minutesRemaining: mins,
+          label: 'ด่วน! เหลือ ${formatMinutesThai(mins)} ($timeLimitLabel)',
+          shortLabel: 'เหลือ ${formatMinutesThai(mins, compact: true)}',
+        );
+      }
+      if (mins <= 60) {
+        return TimeLimitStatus(
+          urgency: TimeUrgency.soon,
+          minutesRemaining: mins,
+          label: 'เหลือ ${formatMinutesThai(mins)} ($timeLimitLabel)',
+          shortLabel: 'เหลือ ${formatMinutesThai(mins, compact: true)}',
+        );
+      }
+      return TimeLimitStatus(
+        urgency: TimeUrgency.normal,
+        minutesRemaining: mins,
+        label: 'เหลือ ${formatMinutesThai(mins)} ($timeLimitLabel)',
+        shortLabel: 'เหลือ ${formatMinutesThai(mins, compact: true)}',
+      );
+    }
+
+    return null;
+  }
+
+  /// True when route ETA exceeds remaining minutes to the deadline.
+  bool isEtaRisky([DateTime? now]) {
+    if (status != StopStatus.pending && status != StopStatus.deferred) {
+      return false;
+    }
+    if (etaMinutes == null) return false;
+    final st = evaluateTimeLimit(now);
+    if (st == null) return false;
+    if (st.urgency == TimeUrgency.waiting) return false;
+    if (timeConstraintType == DeliveryTimeConstraintType.after) return false;
+    return st.minutesRemaining < etaMinutes!;
   }
 
   DeliveryStop copyWith({
@@ -171,6 +350,9 @@ class DeliveryStop {
     double? lng,
     StopStatus? status,
     StopPriority? priority,
+    DeliveryTimeConstraintType? timeConstraintType,
+    String? timeWindowStart,
+    String? timeWindowEnd,
     String? photoPath,
     DateTime? completedAt,
     int? etaMinutes,
@@ -192,6 +374,9 @@ class DeliveryStop {
       lng: lng ?? this.lng,
       status: status ?? this.status,
       priority: priority ?? this.priority,
+      timeConstraintType: timeConstraintType ?? this.timeConstraintType,
+      timeWindowStart: timeWindowStart ?? this.timeWindowStart,
+      timeWindowEnd: timeWindowEnd ?? this.timeWindowEnd,
       photoPath: photoPath ?? this.photoPath,
       completedAt: completedAt ?? this.completedAt,
       etaMinutes: etaMinutes ?? this.etaMinutes,
@@ -215,6 +400,9 @@ class DeliveryStop {
         'lng': lng,
         'status': status.name,
         'priority': priority.name,
+        'timeConstraintType': timeConstraintType.name,
+        'timeWindowStart': timeWindowStart,
+        'timeWindowEnd': timeWindowEnd,
         'photoPath': photoPath,
         'completedAt': completedAt?.toIso8601String(),
         'etaMinutes': etaMinutes,
@@ -248,6 +436,12 @@ class DeliveryStop {
           (p) => p.name == json['priority'],
           orElse: () => StopPriority.normal,
         ),
+        timeConstraintType: DeliveryTimeConstraintType.values.firstWhere(
+          (t) => t.name == json['timeConstraintType'],
+          orElse: () => DeliveryTimeConstraintType.none,
+        ),
+        timeWindowStart: json['timeWindowStart'] as String? ?? '',
+        timeWindowEnd: json['timeWindowEnd'] as String? ?? '',
         photoPath: json['photoPath'] as String? ?? '',
         completedAt: json['completedAt'] != null
             ? DateTime.tryParse(json['completedAt'] as String)
