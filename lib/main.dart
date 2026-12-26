@@ -92,6 +92,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
   String _pinningClientId = 'client_1';
   List<LatLng> _roadPolyline = [];
   List<PlaceSearchHit> _searchHits = [];
+  String _searchNotFoundQuery = '';
 
   LatLng? _currentLoc;
   LatLng? _depot;
@@ -954,25 +955,126 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     return false;
   }
 
+  LatLng? get _searchBiasPoint {
+    if (_currentLoc != null) return _currentLoc;
+    try {
+      return _mapController.camera.center;
+    } catch (_) {
+      for (final s in _clientScopedStops) {
+        if (s.point != null) return s.point;
+      }
+      return null;
+    }
+  }
+
+  /// Uses Android's built-in Google Play Services Geocoder (free, no API key)
+  /// to find Thai shops, villages, and alleys that OSM/Nominatim may miss.
+  Future<List<PlaceSearchHit>> _deviceGeocodeSearch(String term) async {
+    try {
+      final hasCountry =
+          term.contains('ไทย') || term.toLowerCase().contains('thailand');
+      final queryWithCountry = hasCountry ? term : '$term ประเทศไทย';
+      var locs = await locationFromAddress(queryWithCountry)
+          .timeout(const Duration(seconds: 5));
+      if (locs.isEmpty && queryWithCountry != term) {
+        locs = await locationFromAddress(term)
+            .timeout(const Duration(seconds: 4));
+      }
+      if (locs.isEmpty) return [];
+
+      final hits = <PlaceSearchHit>[];
+      for (final loc in locs.take(3)) {
+        // Keep results within Thailand geographic bounds
+        if (loc.latitude < 5.5 ||
+            loc.latitude > 20.6 ||
+            loc.longitude < 97.2 ||
+            loc.longitude > 105.8) {
+          continue;
+        }
+        var sub =
+            'พิกัด ${loc.latitude.toStringAsFixed(5)}, ${loc.longitude.toStringAsFixed(5)}';
+        try {
+          final marks = await placemarkFromCoordinates(
+            loc.latitude,
+            loc.longitude,
+          ).timeout(const Duration(seconds: 3));
+          if (marks.isNotEmpty) {
+            final m = marks.first;
+            final parts = <String?>[
+              m.street,
+              m.subLocality,
+              m.locality,
+              m.administrativeArea,
+            ]
+                .whereType<String>()
+                .map((e) => e.trim())
+                .where((e) => e.isNotEmpty)
+                .toSet()
+                .toList();
+            if (parts.isNotEmpty) sub = parts.join(', ');
+          }
+        } catch (_) {}
+        hits.add(
+          PlaceSearchHit(
+            title: term,
+            subtitle: sub,
+            point: LatLng(loc.latitude, loc.longitude),
+            source: 'Google',
+          ),
+        );
+      }
+      return hits;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<void> _openGoogleMapsSearch(String query) async {
+    final q = query.trim();
+    if (q.isEmpty) return;
+    final uri = Uri.https('www.google.com', '/maps/search/', {
+      'api': '1',
+      'query': q,
+    });
+    if (await launchUrl(uri, mode: LaunchMode.externalApplication)) {
+      _toast(
+          'เจอตำแหน่งใน Google Maps แล้ว กด "แชร์" → เลือก Delivery Navigator ได้เลยครับ!');
+    } else {
+      _toast('ไม่สามารถเปิด Google Maps ได้');
+    }
+  }
+
   Future<void> _searchPlaces() async {
     final q = _searchCtrl.text.trim();
     if (q.isEmpty) {
-      setState(() => _searchHits = []);
+      setState(() {
+        _searchHits = [];
+        _searchNotFoundQuery = '';
+      });
       return;
     }
+    FocusScope.of(context).unfocus();
     setState(() {
       _busy = true;
-      _busyText = 'กำลังค้นหาสถานที่...';
+      _busyText = 'กำลังค้นหาสถานที่ (Google + OSM + ลูกค้าประจำ)...';
+      _searchNotFoundQuery = '';
     });
-    final hits = await LinkParser.searchPlaces(q);
+    final hits = await LinkParser.searchPlaces(
+      q,
+      limit: 8,
+      biasPoint: _searchBiasPoint,
+      savedCustomers: _savedCustomers,
+      deviceGeocoder: _deviceGeocodeSearch,
+    );
     if (!mounted) return;
     setState(() {
       _searchHits = hits;
+      _searchNotFoundQuery = hits.isEmpty ? q : '';
       _busy = false;
       _busyText = '';
     });
     if (hits.isEmpty) {
-      _toast('ไม่พบสถานที่ "$q" ลองพิมพ์ให้สั้นลงครับ');
+      _toast('ไม่พบ "$q" — กดปุ่มค้นใน Google Maps ด้านล่างได้เลยครับ');
     }
   }
 
@@ -1047,8 +1149,11 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
   }
 
   Future<void> _onMapTap(LatLng point) async {
-    if (_searchHits.isNotEmpty) {
-      setState(() => _searchHits = []);
+    if (_searchHits.isNotEmpty || _searchNotFoundQuery.isNotEmpty) {
+      setState(() {
+        _searchHits = [];
+        _searchNotFoundQuery = '';
+      });
     }
     if (_pickTarget == _PickTarget.none) return;
 
@@ -2839,10 +2944,15 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                           child: TextField(
                             controller: _searchCtrl,
                             textInputAction: TextInputAction.search,
-                            onChanged: (_) => setState(() {}),
+                            onChanged: (_) => setState(() {
+                              if (_searchCtrl.text.trim().isEmpty) {
+                                _searchHits = [];
+                                _searchNotFoundQuery = '';
+                              }
+                            }),
                             onSubmitted: (_) => _searchPlaces(),
                             decoration: const InputDecoration(
-                              hintText: 'ค้นหาสถานที่ในไทย...',
+                              hintText: 'ค้นหาสถานที่ / ชื่อร้าน / พิกัด / ลูกค้าประจำ...',
                               filled: false,
                               border: InputBorder.none,
                               enabledBorder: InputBorder.none,
@@ -2856,7 +2966,10 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                             icon: const Icon(Icons.close, size: 18),
                             onPressed: () {
                               _searchCtrl.clear();
-                              setState(() => _searchHits = []);
+                              setState(() {
+                                _searchHits = [];
+                                _searchNotFoundQuery = '';
+                              });
                             },
                           ),
                         IconButton(
@@ -2892,34 +3005,124 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                     margin: const EdgeInsets.only(top: 6),
                     elevation: 6,
                     child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxHeight: 220),
+                      constraints: const BoxConstraints(maxHeight: 260),
                       child: ListView.separated(
                         shrinkWrap: true,
-                        itemCount: _searchHits.length,
+                        itemCount: _searchHits.length + 1,
                         separatorBuilder: (_, __) => const Divider(height: 1),
                         itemBuilder: (_, i) {
+                          if (i == _searchHits.length) {
+                            return ListTile(
+                              dense: true,
+                              leading: const Icon(Icons.open_in_new,
+                                  size: 18, color: Colors.blue),
+                              title: const Text(
+                                'ไม่เจอจุดที่ต้องการ? เปิดหาใน Google Maps',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: Colors.blue,
+                                ),
+                              ),
+                              subtitle: const Text(
+                                'เจอแล้วกด "แชร์" → เลือก Delivery Navigator พิกัดเข้าทันที',
+                                style: TextStyle(fontSize: 11),
+                              ),
+                              onTap: () =>
+                                  _openGoogleMapsSearch(_searchCtrl.text),
+                            );
+                          }
                           final h = _searchHits[i];
+                          final distKm = _currentLoc != null
+                              ? RouteOptimizer.haversineKm(
+                                  _currentLoc!, h.point)
+                              : null;
+                          final badgeColor = switch (h.source) {
+                            'ลูกค้าประจำ' => AppTheme.successEmerald,
+                            'Google' => Colors.blue.shade700,
+                            'พิกัด' => Colors.amber.shade900,
+                            _ => AppTheme.primaryPurple,
+                          };
+                          final leadingIcon = switch (h.source) {
+                            'ลูกค้าประจำ' => Icons.contacts_rounded,
+                            'พิกัด' => Icons.my_location,
+                            'Google' => Icons.location_on,
+                            _ => Icons.place_outlined,
+                          };
                           return ListTile(
                             dense: true,
-                            leading: const Icon(Icons.place_outlined),
-                            title: Text(h.title,
-                                maxLines: 1, overflow: TextOverflow.ellipsis),
-                            subtitle: Text(h.subtitle,
-                                maxLines: 1, overflow: TextOverflow.ellipsis),
+                            leading: Icon(leadingIcon, color: badgeColor),
+                            title: Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    h.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        fontWeight: FontWeight.w700),
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 6, vertical: 1.5),
+                                  decoration: BoxDecoration(
+                                    color: badgeColor.withAlpha(28),
+                                    borderRadius: BorderRadius.circular(99),
+                                  ),
+                                  child: Text(
+                                    h.source,
+                                    style: TextStyle(
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.w800,
+                                      color: badgeColor,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            subtitle: Text(
+                              [
+                                if (distKm != null)
+                                  'ห่าง ${_formatDistanceThai(distKm)}',
+                                if (h.subtitle.isNotEmpty) h.subtitle,
+                              ].join(' • '),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
                             onTap: () async {
                               if (_stops.length >= 200) {
                                 _toast('รอบนี้ครบ 200 จุดแล้ว');
                                 return;
                               }
+                              final mc = h.matchedCustomer;
+                              final targetCid = _activeClientId.isNotEmpty
+                                  ? _activeClientId
+                                  : (mc != null && mc.clientId.isNotEmpty
+                                      ? mc.clientId
+                                      : _effectiveNewStopClientId);
                               final stop = DeliveryStop(
                                 id: 'st_${DateTime.now().microsecondsSinceEpoch}',
-                                clientId: _effectiveNewStopClientId,
+                                clientId: targetCid,
                                 customerName: h.title,
-                                address: '${h.title} ${h.subtitle}'.trim(),
+                                address: mc != null && mc.address.isNotEmpty
+                                    ? mc.address
+                                    : '${h.title} ${h.subtitle}'.trim(),
+                                phone: mc?.phone ?? '',
+                                note: mc?.note ?? '',
+                                timeConstraintType: mc?.timeConstraintType ??
+                                    DeliveryTimeConstraintType.none,
+                                timeWindowStart: mc?.timeWindowStart ?? '',
+                                timeWindowEnd: mc?.timeWindowEnd ?? '',
+                                hasCustomerInfo: mc != null,
                                 lat: h.point.latitude,
                                 lng: h.point.longitude,
                               );
-                              setState(() => _searchHits = []);
+                              setState(() {
+                                _searchHits = [];
+                                _searchNotFoundQuery = '';
+                              });
                               _searchCtrl.clear();
                               if (await _maybeMergeDuplicate(stop,
                                   maxMeters: 35.0)) {
@@ -2938,6 +3141,64 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                             },
                           );
                         },
+                      ),
+                    ),
+                  ),
+
+                if (_searchHits.isEmpty && _searchNotFoundQuery.isNotEmpty)
+                  Card(
+                    margin: const EdgeInsets.only(top: 6),
+                    elevation: 6,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 10),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.search_off_rounded,
+                              color: Colors.orange, size: 22),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  'ไม่พบ "$_searchNotFoundQuery"',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w800,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                                const Text(
+                                  'กดเปิดค้นใน Google Maps แล้วแชร์กลับมาได้เลย',
+                                  style: TextStyle(
+                                      fontSize: 11.5, color: Colors.grey),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          FilledButton.tonalIcon(
+                            style: FilledButton.styleFrom(
+                              minimumSize: const Size(0, 36),
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 10),
+                            ),
+                            onPressed: () =>
+                                _openGoogleMapsSearch(_searchNotFoundQuery),
+                            icon: const Icon(Icons.map_outlined, size: 16),
+                            label: const Text('Google Maps',
+                                style: TextStyle(fontSize: 12)),
+                          ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(Icons.close, size: 16),
+                            onPressed: () =>
+                                setState(() => _searchNotFoundQuery = ''),
+                          ),
+                        ],
                       ),
                     ),
                   ),

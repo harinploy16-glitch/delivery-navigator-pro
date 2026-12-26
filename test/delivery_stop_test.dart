@@ -626,5 +626,89 @@ void main() {
       final sunTheme = AppTheme.sunlight();
       expect(sunTheme.scaffoldBackgroundColor.toARGB32(), 0xFFFFFFFF);
     });
+
+    test('expands Thai place abbreviations and generates fallback queries cleanly', () {
+      expect(
+        LinkParser.normalizeThaiPlaceQuery('รพ.เชียงรายประชานุเคราะห์'),
+        'โรงพยาบาล เชียงรายประชานุเคราะห์',
+      );
+      expect(
+        LinkParser.normalizeThaiPlaceQuery('ม.แม่ฟ้าหลวง ต.ท่าสุด อ.เมือง จ.เชียงราย'),
+        'มหาวิทยาลัย แม่ฟ้าหลวง ตำบล ท่าสุด อำเภอ เมือง จังหวัด เชียงราย',
+      );
+      expect(
+        LinkParser.normalizeThaiPlaceQuery('123/4 ม.5 ซ.ลาดพร้าว 101'),
+        '123/4 หมู่ 5 ซอย ลาดพร้าว 101',
+      );
+
+      final fallbacks = LinkParser.buildFallbackSearchQueries(
+        'ส่งหน้าวัดเจ็ดยอด 12/3 เชียงราย 0891234567',
+      );
+      expect(fallbacks.length, greaterThanOrEqualTo(2));
+      expect(fallbacks.any((q) => !q.contains('0891234567') && !q.contains('12/3')), isTrue);
+    });
+
+    test('searchPlaces supports direct coords, local SavedCustomer hits, and deduplicated deviceGeocoder hits', () async {
+      // 1. Direct coordinates pasted into search box
+      final coordHits = await LinkParser.searchPlaces('19.9105, 99.8406');
+      expect(coordHits.length, 1);
+      expect(coordHits.first.source, 'พิกัด');
+      expect(coordHits.first.point.latitude, closeTo(19.9105, 0.0001));
+
+      // 2. Local SavedCustomer + injected Google deviceGeocoder deduplication & bias sorting
+      final customers = [
+        SavedCustomer(
+          id: 'c1',
+          phone: '0891112222',
+          name: 'ร้านส้มตำวัดเจ็ดยอด',
+          address: 'เชียงราย',
+          lat: 19.9080,
+          lng: 99.8320,
+        ),
+      ];
+      final hits = await LinkParser.searchPlaces(
+        'วัดเจ็ดยอด',
+        biasPoint: const LatLng(19.9100, 99.8300), // Chiang Rai
+        savedCustomers: customers,
+        deviceGeocoder: (q) async => [
+          // Far away province (Chiang Mai)
+          PlaceSearchHit(
+            title: 'วัดเจ็ดยอด เชียงใหม่',
+            subtitle: 'เชียงใหม่',
+            point: const LatLng(18.8085, 98.9718),
+            source: 'Google',
+          ),
+          // Near Chiang Rai (within 70m of saved customer -> deduped)
+          PlaceSearchHit(
+            title: 'วัดเจ็ดยอด เชียงราย (dup)',
+            subtitle: 'เชียงราย',
+            point: const LatLng(19.9081, 99.8321),
+            source: 'Google',
+          ),
+          // Near Chiang Rai (distinct point)
+          PlaceSearchHit(
+            title: 'วัดเจ็ดยอด พระอารามหลวง',
+            subtitle: 'อ.เมือง เชียงราย',
+            point: const LatLng(19.9045, 99.8345),
+            source: 'Google',
+          ),
+        ],
+      );
+
+      expect(hits.first.source, 'ลูกค้าประจำ');
+      expect(hits.first.matchedCustomer?.id, 'c1');
+      // Nearby Chiang Rai hit must rank before far Chiang Mai hit
+      final crIdx = hits.indexWhere((h) => h.title == 'วัดเจ็ดยอด พระอารามหลวง');
+      final cmIdx = hits.indexWhere((h) => h.title == 'วัดเจ็ดยอด เชียงใหม่');
+      expect(crIdx, greaterThan(0));
+      if (cmIdx != -1) {
+        expect(crIdx, lessThan(cmIdx));
+      }
+      // Duplicate within 70m of saved customer must be deduplicated
+      expect(
+        hits.any((h) => h.title == 'วัดเจ็ดยอด เชียงราย (dup)'),
+        isFalse,
+      );
+    });
   });
 }
