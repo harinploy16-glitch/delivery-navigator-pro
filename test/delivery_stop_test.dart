@@ -1,9 +1,13 @@
+import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:delivery_navigator/models/delivery_models.dart';
 import 'package:delivery_navigator/services/intent_bridge.dart';
 import 'package:delivery_navigator/services/link_parser.dart';
 import 'package:delivery_navigator/services/route_optimizer.dart';
+import 'package:delivery_navigator/services/web_sync_service.dart';
 import 'package:delivery_navigator/theme/app_theme.dart';
 
 void main() {
@@ -709,6 +713,132 @@ void main() {
         hits.any((h) => h.title == 'วัดเจ็ดยอด เชียงราย (dup)'),
         isFalse,
       );
+    });
+  });
+
+  group('Two-Way Web Food Order Sync', () {
+    test('persists webOrderId and webOrderCode in DeliveryStop JSON', () {
+      final stop = DeliveryStop(
+        id: 'web_ord1',
+        clientId: 'client_1',
+        address: 'ซอยสันโค้งหลวง 5',
+        customerName: 'คุณก้อย',
+        webOrderId: 'ord1',
+        webOrderCode: 'FD-1024',
+      );
+      expect(stop.isWebOrder, isTrue);
+      final restored = DeliveryStop.fromJson(stop.toJson());
+      expect(restored.webOrderId, 'ord1');
+      expect(restored.webOrderCode, 'FD-1024');
+      expect(restored.isWebOrder, isTrue);
+
+      final manualStop = DeliveryStop(id: 'm1', address: 'ปกติ');
+      expect(manualStop.isWebOrder, isFalse);
+    });
+
+    test('normalizes URL and fetches + parses multi-shop web orders', () async {
+      expect(
+        WebSyncService.normalizeBaseUrl('delivery-food-web.run.app///'),
+        'https://delivery-food-web.run.app',
+      );
+
+      String? capturedKey;
+      final mockClient = MockClient((req) async {
+        capturedKey = req.headers['X-Rider-Sync-Key'];
+        expect(req.url.path, '/api/rider/sync');
+        return http.Response(
+          jsonEncode({
+            'ok': true,
+            'workspaceLabel': 'ทีมไรเดอร์เชียงราย',
+            'syncedAt': '2026-12-27T02:00:00Z',
+            'shops': [
+              {
+                'id': 's1',
+                'clientId': 'client_1',
+                'name': 'ปี่เก๋',
+                'colorHex': '#7C3AED',
+                'isOpen': true,
+              },
+            ],
+            'orders': [
+              {
+                'id': 'ord_99',
+                'orderCode': 'FD-9901',
+                'shopId': 's1',
+                'shopName': 'ปี่เก๋',
+                'clientId': 'client_1',
+                'customerName': 'คุณนัท',
+                'phone': '0812345678',
+                'address': 'หน้า ม.แม่ฟ้าหลวง',
+                'lat': 20.045,
+                'lng': 99.895,
+                'items': [
+                  {'name': 'กะเพราหมูสับไข่ดาว', 'qty': 2},
+                  {'name': 'ชาเย็น', 'qty': 1},
+                ],
+                'totalAmount': 165,
+                'paymentType': 'cod',
+                'paymentMethod': 'none',
+                'codAmount': 165,
+                'parcelCount': 3,
+                'timeConstraintType': 'before',
+                'timeWindowStart': '',
+                'timeWindowEnd': '12:30',
+                'note': 'ไม่ใส่พริก',
+                'status': 'pending',
+              },
+            ],
+          }),
+          200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        );
+      });
+
+      final payload = await WebSyncService.fetchOrders(
+        baseUrl: 'https://example.run.app/',
+        syncKey: 'RDR-TEST-KEY-1234',
+        client: mockClient,
+      );
+
+      expect(capturedKey, 'RDR-TEST-KEY-1234');
+      expect(payload.workspaceLabel, 'ทีมไรเดอร์เชียงราย');
+      expect(payload.shops.length, 1);
+      expect(payload.shops.first.name, 'ปี่เก๋');
+      expect(payload.shops.first.colorValue, 0xFF7C3AED);
+      expect(payload.orders.length, 1);
+
+      final ord = payload.orders.first;
+      expect(ord.id, 'ord_99');
+      expect(ord.isActiveForRider, isTrue);
+      expect(ord.codAmount, 165);
+      expect(ord.timeConstraintType, DeliveryTimeConstraintType.before);
+      expect(ord.timeWindowEnd, '12:30');
+      expect(ord.fullNote, '#FD-9901 • กะเพราหมูสับไข่ดาวx2, ชาเย็นx1 • ไม่ใส่พริก');
+    });
+
+    test('pushes delivered status and paymentMethod back to web server', () async {
+      Map<String, dynamic>? sentBody;
+      String? sentPath;
+      final mockClient = MockClient((req) async {
+        expect(req.method, 'PATCH');
+        sentPath = req.url.path;
+        sentBody = jsonDecode(req.body) as Map<String, dynamic>;
+        return http.Response(jsonEncode({'ok': true}), 200);
+      });
+
+      final ok = await WebSyncService.pushOrderStatus(
+        baseUrl: 'https://example.run.app',
+        syncKey: 'RDR-TEST-KEY-1234',
+        orderId: 'ord_99',
+        status: 'delivered',
+        paymentMethod: PaymentMethod.transfer,
+        client: mockClient,
+      );
+
+      expect(ok, isTrue);
+      expect(sentPath, '/api/rider/orders/ord_99/status');
+      expect(sentBody?['status'], 'delivered');
+      expect(sentBody?['paymentMethod'], 'transfer');
     });
   });
 }

@@ -5,6 +5,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/delivery_models.dart';
 
 class PersistedAppState {
+  static const String defaultWebSyncUrl =
+      'https://delivery-food-web-796666575268.asia-east1.run.app';
+
   PersistedAppState({
     required this.stops,
     required this.history,
@@ -19,6 +22,9 @@ class PersistedAppState {
     this.sunlightMode = false,
     this.voiceAlertEnabled = false,
     this.routeSortMode = 'nearestFirst',
+    this.webSyncUrl = defaultWebSyncUrl,
+    this.webSyncKey = '',
+    this.webAutoSync = false,
     this.start,
     this.depot,
   });
@@ -36,6 +42,9 @@ class PersistedAppState {
   final bool sunlightMode;
   final bool voiceAlertEnabled;
   final String routeSortMode;
+  final String webSyncUrl;
+  final String webSyncKey;
+  final bool webAutoSync;
   final LatLng? start;
   final LatLng? depot;
 }
@@ -100,6 +109,8 @@ class StorageService {
         orElse: () => ThemeMode.system,
       );
 
+      final savedWebUrl = (data['webSyncUrl'] as String? ?? '').trim();
+
       return PersistedAppState(
         stops: stops,
         history: history,
@@ -114,6 +125,11 @@ class StorageService {
         sunlightMode: data['sunlightMode'] == true,
         voiceAlertEnabled: data['voiceAlertEnabled'] == true,
         routeSortMode: data['routeSortMode'] as String? ?? 'nearestFirst',
+        webSyncUrl: savedWebUrl.isNotEmpty
+            ? savedWebUrl
+            : PersistedAppState.defaultWebSyncUrl,
+        webSyncKey: (data['webSyncKey'] as String? ?? '').trim(),
+        webAutoSync: data['webAutoSync'] == true,
         start: parsePt(data['start']),
         depot: parsePt(data['depot']),
       );
@@ -138,6 +154,9 @@ class StorageService {
           'sunlightMode': state.sunlightMode,
           'voiceAlertEnabled': state.voiceAlertEnabled,
           'routeSortMode': state.routeSortMode,
+          'webSyncUrl': state.webSyncUrl,
+          'webSyncKey': state.webSyncKey,
+          'webAutoSync': state.webAutoSync,
           'vehicle': state.vehicle,
           'returnToDepot': state.returnToDepot,
           'depotAddress': state.depotAddress,

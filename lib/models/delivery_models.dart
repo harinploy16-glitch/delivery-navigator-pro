@@ -146,6 +146,8 @@ class DeliveryStop {
     this.completedAt,
     this.etaMinutes,
     this.legDistanceKm,
+    this.webOrderId = '',
+    this.webOrderCode = '',
   });
 
   final String id;
@@ -170,6 +172,10 @@ class DeliveryStop {
   DateTime? completedAt;
   int? etaMinutes;
   double? legDistanceKm;
+  String webOrderId;
+  String webOrderCode;
+
+  bool get isWebOrder => webOrderId.trim().isNotEmpty;
 
   LatLng? get point => lat == null || lng == null ? null : LatLng(lat!, lng!);
 
@@ -357,6 +363,8 @@ class DeliveryStop {
     DateTime? completedAt,
     int? etaMinutes,
     double? legDistanceKm,
+    String? webOrderId,
+    String? webOrderCode,
   }) {
     return DeliveryStop(
       id: id ?? this.id,
@@ -381,6 +389,8 @@ class DeliveryStop {
       completedAt: completedAt ?? this.completedAt,
       etaMinutes: etaMinutes ?? this.etaMinutes,
       legDistanceKm: legDistanceKm ?? this.legDistanceKm,
+      webOrderId: webOrderId ?? this.webOrderId,
+      webOrderCode: webOrderCode ?? this.webOrderCode,
     );
   }
 
@@ -407,6 +417,8 @@ class DeliveryStop {
         'completedAt': completedAt?.toIso8601String(),
         'etaMinutes': etaMinutes,
         'legDistanceKm': legDistanceKm,
+        'webOrderId': webOrderId,
+        'webOrderCode': webOrderCode,
       };
 
   factory DeliveryStop.fromJson(Map<String, dynamic> json) => DeliveryStop(
@@ -448,6 +460,8 @@ class DeliveryStop {
             : null,
         etaMinutes: (json['etaMinutes'] as num?)?.toInt(),
         legDistanceKm: (json['legDistanceKm'] as num?)?.toDouble(),
+        webOrderId: json['webOrderId'] as String? ?? '',
+        webOrderCode: json['webOrderCode'] as String? ?? '',
       );
 }
 

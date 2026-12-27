@@ -15,6 +15,7 @@ import 'services/intent_bridge.dart';
 import 'services/link_parser.dart';
 import 'services/route_optimizer.dart';
 import 'services/storage_service.dart';
+import 'services/web_sync_service.dart';
 import 'theme/app_theme.dart';
 import 'widgets/batch_order_sheet.dart';
 import 'widgets/client_manager_sheet.dart';
@@ -83,6 +84,9 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
   final MapController _mapController = MapController();
   final TextEditingController _searchCtrl = TextEditingController();
   final TextEditingController _depotCtrl = TextEditingController();
+  final TextEditingController _webSyncUrlCtrl =
+      TextEditingController(text: PersistedAppState.defaultWebSyncUrl);
+  final TextEditingController _webSyncKeyCtrl = TextEditingController();
 
   final List<DeliveryStop> _stops = [];
   final List<DeliveryRound> _history = [];
@@ -109,6 +113,10 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
 
   bool _keepScreenOn = false;
   bool _voiceAlertEnabled = false;
+  bool _webAutoSync = false;
+  bool _webSyncing = false;
+  DateTime? _lastWebSyncAt;
+  String _webSyncWorkspace = '';
 
   String _filter = 'all'; // all | timed | pending | delivered | issue
   _PickTarget _pickTarget = _PickTarget.none;
@@ -118,6 +126,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
 
   StreamSubscription<Position>? _gpsSub;
   Timer? _clockTimer;
+  Timer? _webSyncTimer;
   double _headingDegrees = 0;
   bool _autoFollowGps = false;
   bool _satelliteMode = false;
@@ -149,10 +158,13 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     }
     IntentBridge.stopSpeaking();
     _clockTimer?.cancel();
+    _webSyncTimer?.cancel();
     _gpsSub?.cancel();
     _mapController.dispose();
     _searchCtrl.dispose();
     _depotCtrl.dispose();
+    _webSyncUrlCtrl.dispose();
+    _webSyncKeyCtrl.dispose();
     super.dispose();
   }
 
@@ -502,6 +514,11 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
       _keepScreenOn = loaded.keepScreenOn;
       _voiceAlertEnabled = loaded.voiceAlertEnabled;
       _routeSortMode = RouteOptimizer.parseSortMode(loaded.routeSortMode);
+      _webSyncUrlCtrl.text = loaded.webSyncUrl.isNotEmpty
+          ? loaded.webSyncUrl
+          : PersistedAppState.defaultWebSyncUrl;
+      _webSyncKeyCtrl.text = loaded.webSyncKey;
+      _webAutoSync = loaded.webAutoSync;
       _currentLoc = loaded.start;
       _depot = loaded.depot;
       _depotCtrl.text = loaded.depotAddress;
@@ -510,6 +527,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
       await IntentBridge.setKeepScreenOn(true);
     }
     _recomputeFallbackSummary();
+    _configureWebSyncTimer();
   }
 
   Future<void> _persist() async {
@@ -524,12 +542,194 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
         sunlightMode: widget.sunlightMode,
         voiceAlertEnabled: _voiceAlertEnabled,
         routeSortMode: _routeSortMode.name,
+        webSyncUrl: _webSyncUrlCtrl.text.trim().isNotEmpty
+            ? _webSyncUrlCtrl.text.trim()
+            : PersistedAppState.defaultWebSyncUrl,
+        webSyncKey: _webSyncKeyCtrl.text.trim(),
+        webAutoSync: _webAutoSync,
         vehicle: _vehicle,
         returnToDepot: _returnToDepot,
         depotAddress: _depotCtrl.text.trim(),
         themeMode: widget.themeMode,
         start: _currentLoc,
         depot: _depot,
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Two-Way Web Food Order Sync
+  // ---------------------------------------------------------------------------
+
+  bool get _hasWebSyncConfig =>
+      _webSyncUrlCtrl.text.trim().isNotEmpty &&
+      _webSyncKeyCtrl.text.trim().length >= 8;
+
+  void _configureWebSyncTimer() {
+    _webSyncTimer?.cancel();
+    _webSyncTimer = null;
+    if (_webAutoSync && _hasWebSyncConfig) {
+      _webSyncTimer = Timer.periodic(const Duration(seconds: 20), (_) {
+        if (mounted && !_webSyncing) {
+          _syncFromWeb(silent: true);
+        }
+      });
+    }
+  }
+
+  Future<void> _openFoodOrderWeb() async {
+    final normalized = WebSyncService.normalizeBaseUrl(
+      _webSyncUrlCtrl.text.trim().isNotEmpty
+          ? _webSyncUrlCtrl.text.trim()
+          : PersistedAppState.defaultWebSyncUrl,
+    );
+    if (normalized.isEmpty) return;
+    final uri = Uri.tryParse(normalized);
+    if (uri != null) {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    }
+  }
+
+  Future<void> _syncFromWeb({bool silent = false}) async {
+    if (_webSyncing) return;
+    if (!_hasWebSyncConfig) {
+      if (!silent) {
+        _toast('กรุณากรอก Rider Sync Key ในหน้า "ตั้งค่า" ก่อนซิงค์ครับ');
+        setState(() => _tab = 3);
+      }
+      return;
+    }
+
+    setState(() => _webSyncing = true);
+    try {
+      final payload = await WebSyncService.fetchOrders(
+        baseUrl: _webSyncUrlCtrl.text,
+        syncKey: _webSyncKeyCtrl.text,
+      );
+      if (!mounted) return;
+
+      var addedCount = 0;
+      var updatedClients = false;
+
+      setState(() {
+        // 1. Sync shops into DeliveryClient list (match by clientId)
+        for (final shop in payload.shops) {
+          final targetId =
+              shop.clientId.isNotEmpty ? shop.clientId : 'web_shop_${shop.id}';
+          final existingIdx = _clients.indexWhere((c) => c.id == targetId);
+          if (existingIdx == -1) {
+            _clients.add(
+              DeliveryClient(
+                id: targetId,
+                name: shop.name,
+                colorValue: shop.colorValue,
+              ),
+            );
+            updatedClients = true;
+          } else {
+            final existing = _clients[existingIdx];
+            if (existing.name == 'ลูกค้าเจ้าที่ 1' ||
+                existing.name == 'ลูกค้าเจ้าที่ 2') {
+              existing.name = shop.name;
+              existing.colorValue = shop.colorValue;
+              updatedClients = true;
+            }
+          }
+        }
+
+        // 2. Import active web orders not already in queue
+        final existingWebIds = _stops
+            .where((s) => s.webOrderId.isNotEmpty)
+            .map((s) => s.webOrderId)
+            .toSet();
+
+        for (final order in payload.orders) {
+          if (!order.isActiveForRider) continue;
+          if (existingWebIds.contains(order.id)) continue;
+
+          String resolvedClientId = '';
+          if (order.clientId.isNotEmpty && _clientById(order.clientId) != null) {
+            resolvedClientId = order.clientId;
+          } else if (order.shopName.isNotEmpty) {
+            final byName = _clients.where((c) => c.name == order.shopName);
+            if (byName.isNotEmpty) {
+              resolvedClientId = byName.first.id;
+            }
+          }
+          if (resolvedClientId.isEmpty) {
+            resolvedClientId = _effectiveNewStopClientId;
+          }
+
+          final stop = DeliveryStop(
+            id: 'web_${order.id}',
+            webOrderId: order.id,
+            webOrderCode: order.orderCode,
+            clientId: resolvedClientId,
+            address: order.address.isNotEmpty
+                ? order.address
+                : (order.shopName.isNotEmpty ? 'ออเดอร์ ${order.shopName}' : 'ออเดอร์จากเว็บ'),
+            customerName: order.customerName,
+            phone: order.phone,
+            codAmount: order.codAmount,
+            parcelCount: order.parcelCount,
+            hasCustomerInfo: true,
+            note: order.fullNote,
+            lat: order.lat,
+            lng: order.lng,
+            timeConstraintType: order.timeConstraintType,
+            timeWindowStart: order.timeWindowStart,
+            timeWindowEnd: order.timeWindowEnd,
+          );
+          _stops.add(stop);
+          existingWebIds.add(order.id);
+          addedCount++;
+        }
+
+        _lastWebSyncAt = DateTime.now();
+        _webSyncWorkspace = payload.workspaceLabel;
+      });
+
+      if (addedCount > 0 || updatedClients) {
+        _recomputeFallbackSummary();
+        await _persist();
+      }
+
+      if (addedCount > 0) {
+        _toast('🆕 ซิงค์เข้ามา $addedCount ออเดอร์ใหม่จากเว็บสั่งอาหาร!');
+        if (_voiceAlertEnabled) {
+          IntentBridge.speakThai(
+              'มีออเดอร์อาหารใหม่เข้ามา $addedCount ออเดอร์ครับ');
+        }
+      } else if (!silent) {
+        final activeOnWeb =
+            payload.orders.where((o) => o.isActiveForRider).length;
+        _toast(
+            'ซิงค์เว็บเรียบร้อย • ไม่มีออเดอร์ใหม่ (กำลังส่ง/รอส่งบนเว็บ $activeOnWeb รายการ)');
+      }
+    } on WebSyncException catch (e) {
+      if (!silent) _toast(e.message);
+    } finally {
+      if (mounted) {
+        setState(() => _webSyncing = false);
+      }
+    }
+  }
+
+  void _pushWebOrderStatus(
+    DeliveryStop stop,
+    String status, {
+    PaymentMethod? paymentMethod,
+    String? note,
+  }) {
+    if (!stop.isWebOrder || !_hasWebSyncConfig) return;
+    unawaited(
+      WebSyncService.pushOrderStatus(
+        baseUrl: _webSyncUrlCtrl.text,
+        syncKey: _webSyncKeyCtrl.text,
+        orderId: stop.webOrderId,
+        status: status,
+        paymentMethod: paymentMethod,
+        note: note,
       ),
     );
   }
@@ -1644,6 +1844,9 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
       _toast('จุดหมายนี้ยังไม่มีพิกัด');
       return;
     }
+    if (stop != null && stop.isWebOrder && stop.status == StopStatus.pending) {
+      _pushWebOrderStatus(stop, 'delivering');
+    }
     final mode = _vehicle == 'car' ? 'driving' : 'two-wheeler';
     final uri = Uri.parse(
       'https://www.google.com/maps/dir/?api=1'
@@ -1762,6 +1965,11 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     });
     _recomputeFallbackSummary();
     await _persist();
+    _pushWebOrderStatus(
+      stop,
+      'delivered',
+      paymentMethod: chosenPayment,
+    );
 
     if (!mounted) return;
     final next = _nextPendingStop;
@@ -1786,6 +1994,11 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
               });
               _recomputeFallbackSummary();
               await _persist();
+              _pushWebOrderStatus(
+                stop,
+                'delivering',
+                paymentMethod: prevPayment,
+              );
             },
           ),
         ),
@@ -1832,6 +2045,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     });
     _recomputeFallbackSummary();
     await _persist();
+    _pushWebOrderStatus(stop, 'failed', note: chosen);
     _toast('บันทึกส่งไม่สำเร็จ: $chosen');
   }
 
@@ -3902,12 +4116,43 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                             ],
                           ),
 
-                          // Quick Rider Tools Strip (Load Sequence, Customer Book, Wakelock)
+                          // Quick Rider Tools Strip (Web Sync, Load Sequence, Customer Book, Wakelock)
                           const SizedBox(height: 8),
                           SingleChildScrollView(
                             scrollDirection: Axis.horizontal,
                             child: Row(
                               children: [
+                                ActionChip(
+                                  avatar: _webSyncing
+                                      ? const SizedBox(
+                                          width: 14,
+                                          height: 14,
+                                          child: CircularProgressIndicator(
+                                              strokeWidth: 2),
+                                        )
+                                      : Icon(
+                                          Icons.sync_rounded,
+                                          size: 15,
+                                          color: _hasWebSyncConfig
+                                              ? AppTheme.primaryPurple
+                                              : Colors.grey,
+                                        ),
+                                  label: Text(
+                                    _webSyncing
+                                        ? 'กำลังซิงค์...'
+                                        : (_hasWebSyncConfig
+                                            ? 'ซิงค์เว็บ'
+                                            : 'เชื่อมเว็บสั่งอาหาร'),
+                                    style: const TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w700),
+                                  ),
+                                  visualDensity: VisualDensity.compact,
+                                  onPressed: _webSyncing
+                                      ? null
+                                      : () => _syncFromWeb(silent: false),
+                                ),
+                                const SizedBox(width: 6),
                                 ActionChip(
                                   avatar: const Icon(Icons.inventory_2_outlined,
                                       size: 15, color: AppTheme.primaryPurple),
@@ -4673,6 +4918,10 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
   }
 
   Widget _buildSettingsTab() {
+    final lastSyncLabel = _lastWebSyncAt == null
+        ? null
+        : '${_lastWebSyncAt!.hour.toString().padLeft(2, '0')}:${_lastWebSyncAt!.minute.toString().padLeft(2, '0')}:${_lastWebSyncAt!.second.toString().padLeft(2, '0')}';
+
     return Scaffold(
       appBar: AppBar(
         title: const Text('ตั้งค่า & คู่มือ'),
@@ -4680,6 +4929,184 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
       body: ListView(
         padding: const EdgeInsets.all(14),
         children: [
+          // Two-Way Food Order Website Sync Card
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: AppTheme.primaryPurple.withAlpha(32),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: const Icon(
+                          Icons.cloud_sync_rounded,
+                          color: AppTheme.primaryPurple,
+                          size: 20,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      const Expanded(
+                        child: Text(
+                          'ซิงค์เว็บสั่งอาหาร (2 ทาง)',
+                          style: TextStyle(
+                              fontSize: 15.5, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 9, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: (_hasWebSyncConfig
+                                  ? AppTheme.successEmerald
+                                  : Colors.grey)
+                              .withAlpha(32),
+                          borderRadius: BorderRadius.circular(99),
+                        ),
+                        child: Text(
+                          _hasWebSyncConfig ? 'พร้อมซิงค์' : 'ยังไม่ตั้งค่า',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w800,
+                            color: _hasWebSyncConfig
+                                ? AppTheme.successEmerald
+                                : Colors.grey.shade700,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'ดึงออเดอร์อาหารจากเว็บเข้าคิวส่งอัตโนมัติ (แยกร้านให้ครบ + พิกัด + COD + เวลาจำกัด) และเมื่อกด "ส่งแล้ว" ในแอป สถานะบนเว็บจะอัปเดตให้ลูกค้าเห็นทันที',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _webSyncUrlCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'URL เว็บสั่งอาหาร',
+                      hintText: 'https://...',
+                      prefixIcon: Icon(Icons.language_rounded, size: 18),
+                      isDense: true,
+                    ),
+                    keyboardType: TextInputType.url,
+                    onChanged: (_) {
+                      setState(() {});
+                      _persist();
+                      _configureWebSyncTimer();
+                    },
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _webSyncKeyCtrl,
+                    decoration: InputDecoration(
+                      labelText: 'Rider Sync Key (คัดลอกจากแท็บ ร้าน & ไรเดอร์ บนเว็บ)',
+                      hintText: 'เช่น RDR-XXXX-XXXX...',
+                      prefixIcon: const Icon(Icons.vpn_key_outlined, size: 18),
+                      isDense: true,
+                      suffixIcon: IconButton(
+                        tooltip: 'วางจากคลิปบอร์ด',
+                        icon: const Icon(Icons.content_paste_rounded, size: 18),
+                        onPressed: () async {
+                          final clip = await Clipboard.getData('text/plain');
+                          final pasted = (clip?.text ?? '').trim();
+                          if (pasted.isEmpty) {
+                            _toast('ยังไม่มีข้อความในคลิปบอร์ดครับ');
+                            return;
+                          }
+                          setState(() => _webSyncKeyCtrl.text = pasted);
+                          await _persist();
+                          _configureWebSyncTimer();
+                          _toast('วาง Rider Sync Key เรียบร้อย กดซิงค์ได้เลย!');
+                        },
+                      ),
+                    ),
+                    onChanged: (_) {
+                      setState(() {});
+                      _persist();
+                      _configureWebSyncTimer();
+                    },
+                  ),
+                  const SizedBox(height: 6),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    secondary: const Icon(Icons.autorenew_rounded,
+                        color: AppTheme.primaryPurple),
+                    title: const Text('ดึงออเดอร์อัตโนมัติทุก 20 วินาที',
+                        style: TextStyle(fontWeight: FontWeight.w700)),
+                    subtitle: const Text(
+                        'ออเดอร์ใหม่เด้งเข้าคิวเองพร้อมเสียงแจ้งเตือน'),
+                    value: _webAutoSync,
+                    onChanged: (v) async {
+                      setState(() => _webAutoSync = v);
+                      await _persist();
+                      _configureWebSyncTimer();
+                      if (v && _hasWebSyncConfig) {
+                        _syncFromWeb(silent: true);
+                      }
+                    },
+                  ),
+                  if (lastSyncLabel != null) ...[
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Text(
+                        'ซิงค์ล่าสุด: $lastSyncLabel${_webSyncWorkspace.isNotEmpty ? ' • $_webSyncWorkspace' : ''}',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: AppTheme.successEmerald,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                  Row(
+                    children: [
+                      Expanded(
+                        child: FilledButton.icon(
+                          onPressed: _webSyncing
+                              ? null
+                              : () async {
+                                  await _persist();
+                                  await _syncFromWeb(silent: false);
+                                },
+                          icon: _webSyncing
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Colors.white,
+                                  ),
+                                )
+                              : const Icon(Icons.sync_rounded, size: 18),
+                          label: Text(_webSyncing
+                              ? 'กำลังซิงค์...'
+                              : 'ซิงค์ออเดอร์เดี๋ยวนี้'),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      OutlinedButton.icon(
+                        onPressed: _openFoodOrderWeb,
+                        icon: const Icon(Icons.open_in_new_rounded, size: 17),
+                        label: const Text('เปิดเว็บ'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+
           // Outdoor Rider Mode Card (Wakelock + Sunlight Mode + Thai Voice Alert)
           Card(
             child: Padding(
