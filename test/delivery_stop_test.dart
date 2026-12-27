@@ -840,5 +840,147 @@ void main() {
       expect(sentBody?['status'], 'delivered');
       expect(sentBody?['paymentMethod'], 'transfer');
     });
+
+    test('parses zone pool payload, handles atomic claim (200 & 409 conflict), and releaseOrder', () async {
+      final mockClient = MockClient((req) async {
+        if (req.url.path == '/api/rider/sync') {
+          return http.Response(
+            jsonEncode({
+              'ok': true,
+              'workspaceLabel': 'พี่บอย',
+              'dispatchMode': 'zone_pool',
+              'syncedAt': '2026-12-27T03:15:00Z',
+              'rider': {
+                'id': 'u1_123',
+                'name': 'พี่บอย',
+                'zoneIds': ['z_bandu'],
+                'zoneNames': ['บ้านดู่'],
+                'allowAllZones': true,
+              },
+              'zones': [
+                {
+                  'id': 'z_bandu',
+                  'name': 'บ้านดู่',
+                  'colorHex': '#EA580C',
+                  'centerLat': 19.985,
+                  'centerLng': 99.858,
+                  'radiusKm': 6,
+                },
+              ],
+              'shops': [],
+              'orders': [],
+              'poolOrders': [
+                {
+                  'id': 'pool_1',
+                  'orderCode': 'FD-5501',
+                  'shopId': 's1',
+                  'shopName': 'ร้านปี่เก๋',
+                  'clientId': 'client_1',
+                  'customerName': 'คุณเอ',
+                  'phone': '0891112222',
+                  'address': 'หน้า ม.แม่ฟ้าหลวง',
+                  'lat': 20.045,
+                  'lng': 99.895,
+                  'items': [
+                    {'name': 'กะเพราหมูกรอบ', 'qty': 1},
+                  ],
+                  'totalAmount': 65,
+                  'paymentType': 'cod',
+                  'paymentMethod': 'none',
+                  'codAmount': 65,
+                  'parcelCount': 1,
+                  'timeConstraintType': 'none',
+                  'timeWindowStart': '',
+                  'timeWindowEnd': '',
+                  'note': '',
+                  'status': 'pending',
+                  'zoneId': 'z_bandu',
+                  'zoneName': 'บ้านดู่',
+                  'zoneColorHex': '#EA580C',
+                  'inMyZone': true,
+                },
+              ],
+            }),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        if (req.url.path == '/api/rider/orders/pool_1/claim') {
+          return http.Response(
+            jsonEncode({
+              'ok': true,
+              'order': {
+                'id': 'pool_1',
+                'orderCode': 'FD-5501',
+                'shopName': 'ร้านปี่เก๋',
+                'customerName': 'คุณเอ',
+                'status': 'accepted',
+                'assignedRiderId': 'u1_123',
+                'assignedRiderName': 'พี่บอย',
+                'zoneName': 'บ้านดู่',
+              },
+            }),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        if (req.url.path == '/api/rider/orders/pool_taken/claim') {
+          return http.Response(
+            jsonEncode({'error': 'ออเดอร์นี้ถูก "พี่ต้น" รับไปแล้วครับ'}),
+            409,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        if (req.url.path == '/api/rider/orders/pool_1/release') {
+          return http.Response(jsonEncode({'ok': true}), 200);
+        }
+        return http.Response('Not found', 404);
+      });
+
+      final payload = await WebSyncService.fetchOrders(
+        baseUrl: 'https://delivery-food-order.cloud.run',
+        syncKey: 'RN-BOY1-TESTKEY',
+        client: mockClient,
+      );
+      expect(payload.dispatchMode, 'zone_pool');
+      expect(payload.rider?.name, 'พี่บอย');
+      expect(payload.rider?.zoneNames, ['บ้านดู่']);
+      expect(payload.zones.length, 1);
+      expect(payload.poolOrders.length, 1);
+      expect(payload.poolOrders.first.inMyZone, isTrue);
+      expect(payload.poolOrders.first.zoneName, 'บ้านดู่');
+      expect(payload.poolOrders.first.fullNote, contains('[โซนบ้านดู่]'));
+
+      final claimed = await WebSyncService.claimOrder(
+        baseUrl: 'https://delivery-food-order.cloud.run',
+        syncKey: 'RN-BOY1-TESTKEY',
+        orderId: 'pool_1',
+        client: mockClient,
+      );
+      expect(claimed.assignedRiderName, 'พี่บอย');
+      expect(claimed.status, 'accepted');
+
+      await expectLater(
+        WebSyncService.claimOrder(
+          baseUrl: 'https://delivery-food-order.cloud.run',
+          syncKey: 'RN-BOY1-TESTKEY',
+          orderId: 'pool_taken',
+          client: mockClient,
+        ),
+        throwsA(
+          isA<WebSyncException>()
+              .having((e) => e.isConflict, 'isConflict', isTrue)
+              .having((e) => e.message, 'message', contains('พี่ต้น')),
+        ),
+      );
+
+      final released = await WebSyncService.releaseOrder(
+        baseUrl: 'https://delivery-food-order.cloud.run',
+        syncKey: 'RN-BOY1-TESTKEY',
+        orderId: 'pool_1',
+        client: mockClient,
+      );
+      expect(released, isTrue);
+    });
   });
 }

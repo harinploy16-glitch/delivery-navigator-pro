@@ -22,6 +22,7 @@ import 'widgets/client_manager_sheet.dart';
 import 'widgets/customer_book_sheet.dart';
 import 'widgets/load_sequence_sheet.dart';
 import 'widgets/stop_editor_sheet.dart';
+import 'widgets/zone_pool_sheet.dart';
 
 export 'models/delivery_models.dart';
 
@@ -116,7 +117,8 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
   bool _webAutoSync = false;
   bool _webSyncing = false;
   DateTime? _lastWebSyncAt;
-  String _webSyncWorkspace = '';
+  WebSyncRiderProfile? _webRiderProfile;
+  List<WebSyncOrder> _webPoolOrders = [];
 
   String _filter = 'all'; // all | timed | pending | delivered | issue
   _PickTarget _pickTarget = _PickTarget.none;
@@ -590,15 +592,58 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     }
   }
 
-  Future<void> _syncFromWeb({bool silent = false}) async {
-    if (_webSyncing) return;
+  DeliveryStop _buildStopFromWebOrder(WebSyncOrder order) {
+    String resolvedClientId = '';
+    if (order.clientId.isNotEmpty && _clientById(order.clientId) != null) {
+      resolvedClientId = order.clientId;
+    } else if (order.shopName.isNotEmpty) {
+      final byName = _clients.where((c) => c.name == order.shopName);
+      if (byName.isNotEmpty) {
+        resolvedClientId = byName.first.id;
+      }
+    }
+    if (resolvedClientId.isEmpty) {
+      resolvedClientId = _effectiveNewStopClientId;
+    }
+
+    return DeliveryStop(
+      id: 'web_${order.id}',
+      webOrderId: order.id,
+      webOrderCode: order.orderCode,
+      clientId: resolvedClientId,
+      address: order.address.isNotEmpty
+          ? order.address
+          : (order.shopName.isNotEmpty
+              ? 'ออเดอร์ ${order.shopName}'
+              : 'ออเดอร์จากเว็บ'),
+      customerName: order.customerName,
+      phone: order.phone,
+      codAmount: order.codAmount,
+      parcelCount: order.parcelCount,
+      hasCustomerInfo: true,
+      note: order.fullNote,
+      lat: order.lat,
+      lng: order.lng,
+      timeConstraintType: order.timeConstraintType,
+      timeWindowStart: order.timeWindowStart,
+      timeWindowEnd: order.timeWindowEnd,
+    );
+  }
+
+  Future<WebSyncPayload?> _syncFromWeb({bool silent = false}) async {
+    if (_webSyncing) return null;
     if (!_hasWebSyncConfig) {
       if (!silent) {
         _toast('กรุณากรอก Rider Sync Key ในหน้า "ตั้งค่า" ก่อนซิงค์ครับ');
         setState(() => _tab = 3);
       }
-      return;
+      return null;
     }
+
+    final prevMyZonePoolIds = _webPoolOrders
+        .where((o) => o.inMyZone)
+        .map((o) => o.id)
+        .toSet();
 
     setState(() => _webSyncing = true);
     try {
@@ -606,7 +651,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
         baseUrl: _webSyncUrlCtrl.text,
         syncKey: _webSyncKeyCtrl.text,
       );
-      if (!mounted) return;
+      if (!mounted) return null;
 
       var addedCount = 0;
       var updatedClients = false;
@@ -637,7 +682,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
           }
         }
 
-        // 2. Import active web orders not already in queue
+        // 2. Import my assigned active orders not already in queue
         final existingWebIds = _stops
             .where((s) => s.webOrderId.isNotEmpty)
             .map((s) => s.webOrderId)
@@ -647,46 +692,16 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
           if (!order.isActiveForRider) continue;
           if (existingWebIds.contains(order.id)) continue;
 
-          String resolvedClientId = '';
-          if (order.clientId.isNotEmpty && _clientById(order.clientId) != null) {
-            resolvedClientId = order.clientId;
-          } else if (order.shopName.isNotEmpty) {
-            final byName = _clients.where((c) => c.name == order.shopName);
-            if (byName.isNotEmpty) {
-              resolvedClientId = byName.first.id;
-            }
-          }
-          if (resolvedClientId.isEmpty) {
-            resolvedClientId = _effectiveNewStopClientId;
-          }
-
-          final stop = DeliveryStop(
-            id: 'web_${order.id}',
-            webOrderId: order.id,
-            webOrderCode: order.orderCode,
-            clientId: resolvedClientId,
-            address: order.address.isNotEmpty
-                ? order.address
-                : (order.shopName.isNotEmpty ? 'ออเดอร์ ${order.shopName}' : 'ออเดอร์จากเว็บ'),
-            customerName: order.customerName,
-            phone: order.phone,
-            codAmount: order.codAmount,
-            parcelCount: order.parcelCount,
-            hasCustomerInfo: true,
-            note: order.fullNote,
-            lat: order.lat,
-            lng: order.lng,
-            timeConstraintType: order.timeConstraintType,
-            timeWindowStart: order.timeWindowStart,
-            timeWindowEnd: order.timeWindowEnd,
-          );
-          _stops.add(stop);
+          _stops.add(_buildStopFromWebOrder(order));
           existingWebIds.add(order.id);
           addedCount++;
         }
 
+        _webRiderProfile = payload.rider;
+        _webPoolOrders = payload.poolOrders
+            .where((o) => !existingWebIds.contains(o.id))
+            .toList();
         _lastWebSyncAt = DateTime.now();
-        _webSyncWorkspace = payload.workspaceLabel;
       });
 
       if (addedCount > 0 || updatedClients) {
@@ -694,24 +709,132 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
         await _persist();
       }
 
+      final newPoolInMyZone = _webPoolOrders
+          .where((o) => o.inMyZone && !prevMyZonePoolIds.contains(o.id))
+          .length;
+
       if (addedCount > 0) {
-        _toast('🆕 ซิงค์เข้ามา $addedCount ออเดอร์ใหม่จากเว็บสั่งอาหาร!');
+        _toast('🆕 ซิงค์เข้ามา $addedCount ออเดอร์ใหม่เข้าคิวของคุณแล้ว!');
         if (_voiceAlertEnabled) {
           IntentBridge.speakThai(
               'มีออเดอร์อาหารใหม่เข้ามา $addedCount ออเดอร์ครับ');
         }
-      } else if (!silent) {
-        final activeOnWeb =
-            payload.orders.where((o) => o.isActiveForRider).length;
+      } else if (newPoolInMyZone > 0) {
         _toast(
-            'ซิงค์เว็บเรียบร้อย • ไม่มีออเดอร์ใหม่ (กำลังส่ง/รอส่งบนเว็บ $activeOnWeb รายการ)');
+            '📥 มีงานรอคัดในโซนใหม่ $newPoolInMyZone รายการ! กดปุ่ม "คัดงานโซน" เพื่อเลือกวิ่งได้เลย');
+        if (_voiceAlertEnabled) {
+          IntentBridge.speakThai(
+              'มีงานใหม่รอคัดในโซน $newPoolInMyZone รายการครับ');
+        }
+      } else if (!silent) {
+        final myZoneWaiting = _webPoolOrders.where((o) => o.inMyZone).length;
+        if (myZoneWaiting > 0) {
+          _toast(
+              'ซิงค์แล้ว • มีงานรอคัดในโซน $myZoneWaiting รายการ (กดปุ่ม "คัดงานโซน" เพื่อเลือก)');
+        } else {
+          _toast('ซิงค์เว็บเรียบร้อย • ยังไม่มีออเดอร์ใหม่ครับ');
+        }
       }
+      return payload;
     } on WebSyncException catch (e) {
       if (!silent) _toast(e.message);
+      return null;
     } finally {
       if (mounted) {
         setState(() => _webSyncing = false);
       }
+    }
+  }
+
+  Future<void> _openZonePoolSheet() async {
+    if (!_hasWebSyncConfig) {
+      _toast('กรุณากรอก Rider Sync Key ส่วนตัวในหน้า "ตั้งค่า" ก่อนครับ');
+      setState(() => _tab = 3);
+      return;
+    }
+    await _syncFromWeb(silent: true);
+    if (!mounted) return;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => ZonePoolSheet(
+        poolOrders: _webPoolOrders,
+        riderProfile: _webRiderProfile,
+        currentLocation: _currentLoc,
+        onRefresh: () async {
+          await _syncFromWeb(silent: true);
+          return _webPoolOrders;
+        },
+        onClaimOrders: _claimWebOrders,
+      ),
+    );
+  }
+
+  Future<List<String>> _claimWebOrders(List<WebSyncOrder> selected) async {
+    final claimedIds = <String>[];
+    String? conflictMsg;
+
+    for (final ord in selected) {
+      try {
+        final claimed = await WebSyncService.claimOrder(
+          baseUrl: _webSyncUrlCtrl.text,
+          syncKey: _webSyncKeyCtrl.text,
+          orderId: ord.id,
+        );
+        claimedIds.add(ord.id);
+        if (!mounted) continue;
+        setState(() {
+          if (!_stops.any((s) => s.webOrderId == claimed.id)) {
+            _stops.add(_buildStopFromWebOrder(claimed));
+          }
+          _webPoolOrders.removeWhere((p) => p.id == ord.id);
+        });
+      } on WebSyncException catch (e) {
+        conflictMsg = e.message;
+        if (e.isConflict && mounted) {
+          setState(() {
+            _webPoolOrders.removeWhere((p) => p.id == ord.id);
+          });
+        }
+      }
+    }
+
+    if (claimedIds.isNotEmpty) {
+      _recomputeFallbackSummary();
+      await _persist();
+    }
+
+    if (claimedIds.isNotEmpty && conflictMsg == null) {
+      _toast('✅ รับ ${claimedIds.length} งานเข้าคิวส่งเรียบร้อย!');
+    } else if (claimedIds.isNotEmpty && conflictMsg != null) {
+      _toast('รับเข้าคิวแล้ว ${claimedIds.length} งาน • $conflictMsg');
+    } else if (conflictMsg != null) {
+      _toast(conflictMsg);
+    }
+
+    return claimedIds;
+  }
+
+  Future<void> _releaseWebOrder(DeliveryStop stop) async {
+    if (!stop.isWebOrder || !_hasWebSyncConfig) return;
+    final ok = await WebSyncService.releaseOrder(
+      baseUrl: _webSyncUrlCtrl.text,
+      syncKey: _webSyncKeyCtrl.text,
+      orderId: stop.webOrderId,
+    );
+    if (!mounted) return;
+    if (ok) {
+      setState(() {
+        _stops.removeWhere((s) => s.id == stop.id);
+      });
+      _recomputeFallbackSummary();
+      await _persist();
+      _toast('ปล่อยงาน "${stop.displayTitle}" คืนโซนให้ไรเดอร์อื่นรับแทนแล้ว');
+      unawaited(_syncFromWeb(silent: true));
+    } else {
+      _toast('ปล่อยงานคืนโซนไม่สำเร็จ กรุณาเช็กอินเทอร์เน็ตครับ');
     }
   }
 
@@ -2124,6 +2247,17 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                 _openStopEditor(initial: stop, isEditing: true);
               },
             ),
+            if (stop.isWebOrder &&
+                stop.status != StopStatus.delivered &&
+                _hasWebSyncConfig)
+              ListTile(
+                leading: const Icon(Icons.undo_rounded, color: Colors.orange),
+                title: const Text('ปล่อยงานคืนโซน (ให้ไรเดอร์อื่นรับแทน)'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _releaseWebOrder(stop);
+                },
+              ),
             if (canSaveCustomer)
               ListTile(
                 leading: const Icon(Icons.contacts_outlined,
@@ -4116,12 +4250,41 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                             ],
                           ),
 
-                          // Quick Rider Tools Strip (Web Sync, Load Sequence, Customer Book, Wakelock)
+                          // Quick Rider Tools Strip (Zone Pool, Web Sync, Load Sequence, Customer Book, Wakelock)
                           const SizedBox(height: 8),
                           SingleChildScrollView(
                             scrollDirection: Axis.horizontal,
                             child: Row(
                               children: [
+                                if (_hasWebSyncConfig) ...[
+                                  ActionChip(
+                                    avatar: Icon(
+                                      Icons.inbox_rounded,
+                                      size: 15,
+                                      color: _webPoolOrders
+                                              .any((o) => o.inMyZone)
+                                          ? Colors.amber.shade900
+                                          : AppTheme.primaryPurple,
+                                    ),
+                                    backgroundColor: _webPoolOrders
+                                            .any((o) => o.inMyZone)
+                                        ? Colors.amber.shade100
+                                        : null,
+                                    label: Text(
+                                      _webPoolOrders.isNotEmpty
+                                          ? 'คัดงานโซน (${_webPoolOrders.where((o) => o.inMyZone).length})'
+                                          : 'คัดงานโซน',
+                                      style: const TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w800),
+                                    ),
+                                    visualDensity: VisualDensity.compact,
+                                    onPressed: _webSyncing
+                                        ? null
+                                        : _openZonePoolSheet,
+                                  ),
+                                  const SizedBox(width: 6),
+                                ],
                                 ActionChip(
                                   avatar: _webSyncing
                                       ? const SizedBox(
@@ -5055,16 +5218,31 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                       }
                     },
                   ),
-                  if (lastSyncLabel != null) ...[
+                  if (lastSyncLabel != null || _webRiderProfile != null) ...[
                     Padding(
                       padding: const EdgeInsets.only(bottom: 8),
-                      child: Text(
-                        'ซิงค์ล่าสุด: $lastSyncLabel${_webSyncWorkspace.isNotEmpty ? ' • $_webSyncWorkspace' : ''}',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          color: AppTheme.successEmerald,
-                          fontWeight: FontWeight.w600,
-                        ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if (_webRiderProfile != null)
+                            Text(
+                              '🛵 ไรเดอร์: ${_webRiderProfile!.name}${_webRiderProfile!.zoneNames.isNotEmpty ? ' • โซนประจำ: ${_webRiderProfile!.zoneNames.join(', ')}' : ' • ทุกโซน'}',
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                color: AppTheme.primaryPurple,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          if (lastSyncLabel != null)
+                            Text(
+                              'ซิงค์ล่าสุด: $lastSyncLabel${_webPoolOrders.isNotEmpty ? ' • งานรอคัดในโซน ${_webPoolOrders.where((o) => o.inMyZone).length} รายการ' : ''}',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: AppTheme.successEmerald,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                        ],
                       ),
                     ),
                   ],
@@ -5088,16 +5266,24 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                                   ),
                                 )
                               : const Icon(Icons.sync_rounded, size: 18),
-                          label: Text(_webSyncing
-                              ? 'กำลังซิงค์...'
-                              : 'ซิงค์ออเดอร์เดี๋ยวนี้'),
+                          label: Text(_webSyncing ? 'กำลังซิงค์...' : 'ซิงค์'),
                         ),
                       ),
                       const SizedBox(width: 8),
-                      OutlinedButton.icon(
+                      Expanded(
+                        child: FilledButton.tonalIcon(
+                          onPressed: _webSyncing ? null : _openZonePoolSheet,
+                          icon: const Icon(Icons.inbox_rounded, size: 18),
+                          label: Text(_webPoolOrders.isNotEmpty
+                              ? 'คัดงานโซน (${_webPoolOrders.where((o) => o.inMyZone).length})'
+                              : 'คัดงานโซน'),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      IconButton.outlined(
+                        tooltip: 'เปิดเว็บสั่งอาหาร',
                         onPressed: _openFoodOrderWeb,
-                        icon: const Icon(Icons.open_in_new_rounded, size: 17),
-                        label: const Text('เปิดเว็บ'),
+                        icon: const Icon(Icons.open_in_new_rounded, size: 18),
                       ),
                     ],
                   ),

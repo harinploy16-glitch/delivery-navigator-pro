@@ -44,6 +44,72 @@ class WebSyncShop {
   }
 }
 
+class WebSyncZone {
+  const WebSyncZone({
+    required this.id,
+    required this.name,
+    required this.colorValue,
+    required this.centerLat,
+    required this.centerLng,
+    required this.radiusKm,
+  });
+
+  final String id;
+  final String name;
+  final int colorValue;
+  final double centerLat;
+  final double centerLng;
+  final double radiusKm;
+
+  factory WebSyncZone.fromJson(Map<String, dynamic> json) {
+    return WebSyncZone(
+      id: (json['id'] as String? ?? '').trim(),
+      name: (json['name'] as String? ?? 'โซนจัดส่ง').trim(),
+      colorValue: WebSyncShop.parseHexColor(
+        json['colorHex'] as String?,
+        fallback: 0xFF0284C7,
+      ),
+      centerLat: (json['centerLat'] as num?)?.toDouble() ?? 0,
+      centerLng: (json['centerLng'] as num?)?.toDouble() ?? 0,
+      radiusKm: (json['radiusKm'] as num?)?.toDouble() ?? 5,
+    );
+  }
+}
+
+class WebSyncRiderProfile {
+  const WebSyncRiderProfile({
+    required this.id,
+    required this.name,
+    this.zoneIds = const [],
+    this.zoneNames = const [],
+    this.allowAllZones = true,
+  });
+
+  final String id;
+  final String name;
+  final List<String> zoneIds;
+  final List<String> zoneNames;
+  final bool allowAllZones;
+
+  factory WebSyncRiderProfile.fromJson(Map<String, dynamic> json) {
+    return WebSyncRiderProfile(
+      id: (json['id'] as String? ?? '').trim(),
+      name: (json['name'] as String? ?? 'ไรเดอร์').trim(),
+      zoneIds: (json['zoneIds'] as List? ?? [])
+          .whereType<String>()
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList(),
+      zoneNames: (json['zoneNames'] as List? ?? [])
+          .whereType<String>()
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList(),
+      allowAllZones: json['allowAllZones'] != false,
+    );
+  }
+}
+
 class WebSyncOrder {
   const WebSyncOrder({
     required this.id,
@@ -67,6 +133,12 @@ class WebSyncOrder {
     required this.timeWindowEnd,
     required this.note,
     required this.status,
+    this.zoneId = '',
+    this.zoneName = '',
+    this.zoneColorValue = 0xFF64748B,
+    this.assignedRiderId = '',
+    this.assignedRiderName = '',
+    this.inMyZone = true,
   });
 
   final String id;
@@ -90,6 +162,12 @@ class WebSyncOrder {
   final String timeWindowEnd;
   final String note;
   final String status;
+  final String zoneId;
+  final String zoneName;
+  final int zoneColorValue;
+  final String assignedRiderId;
+  final String assignedRiderName;
+  final bool inMyZone;
 
   bool get isActiveForRider =>
       status == 'pending' || status == 'accepted' || status == 'delivering';
@@ -97,6 +175,7 @@ class WebSyncOrder {
   String get fullNote {
     final parts = <String>[];
     if (orderCode.isNotEmpty) parts.add('#$orderCode');
+    if (zoneName.isNotEmpty) parts.add('[โซน$zoneName]');
     if (itemsSummary.isNotEmpty) parts.add(itemsSummary);
     if (note.isNotEmpty) parts.add(note);
     return parts.join(' • ');
@@ -143,6 +222,15 @@ class WebSyncOrder {
       timeWindowEnd: (json['timeWindowEnd'] as String? ?? '').trim(),
       note: (json['note'] as String? ?? '').trim(),
       status: (json['status'] as String? ?? 'pending').trim(),
+      zoneId: (json['zoneId'] as String? ?? '').trim(),
+      zoneName: (json['zoneName'] as String? ?? '').trim(),
+      zoneColorValue: WebSyncShop.parseHexColor(
+        json['zoneColorHex'] as String?,
+        fallback: 0xFF64748B,
+      ),
+      assignedRiderId: (json['assignedRiderId'] as String? ?? '').trim(),
+      assignedRiderName: (json['assignedRiderName'] as String? ?? '').trim(),
+      inMyZone: json['inMyZone'] != false,
     );
   }
 }
@@ -153,12 +241,20 @@ class WebSyncPayload {
     required this.syncedAt,
     required this.shops,
     required this.orders,
+    this.zones = const [],
+    this.poolOrders = const [],
+    this.rider,
+    this.dispatchMode = 'direct',
   });
 
   final String workspaceLabel;
   final String syncedAt;
   final List<WebSyncShop> shops;
   final List<WebSyncOrder> orders;
+  final List<WebSyncZone> zones;
+  final List<WebSyncOrder> poolOrders;
+  final WebSyncRiderProfile? rider;
+  final String dispatchMode;
 
   factory WebSyncPayload.fromJson(Map<String, dynamic> json) {
     final shops = (json['shops'] as List? ?? [])
@@ -166,23 +262,45 @@ class WebSyncPayload {
         .map((e) => WebSyncShop.fromJson(Map<String, dynamic>.from(e)))
         .where((s) => s.id.isNotEmpty)
         .toList();
+    final zones = (json['zones'] as List? ?? [])
+        .whereType<Map>()
+        .map((e) => WebSyncZone.fromJson(Map<String, dynamic>.from(e)))
+        .where((z) => z.id.isNotEmpty)
+        .toList();
     final orders = (json['orders'] as List? ?? [])
         .whereType<Map>()
         .map((e) => WebSyncOrder.fromJson(Map<String, dynamic>.from(e)))
         .where((o) => o.id.isNotEmpty)
         .toList();
+    final poolOrders = (json['poolOrders'] as List? ?? [])
+        .whereType<Map>()
+        .map((e) => WebSyncOrder.fromJson(Map<String, dynamic>.from(e)))
+        .where((o) => o.id.isNotEmpty)
+        .toList();
+    final riderRaw = json['rider'];
+    final rider = riderRaw is Map
+        ? WebSyncRiderProfile.fromJson(Map<String, dynamic>.from(riderRaw))
+        : null;
+
     return WebSyncPayload(
       workspaceLabel: (json['workspaceLabel'] as String? ?? '').trim(),
       syncedAt: (json['syncedAt'] as String? ?? '').trim(),
       shops: shops,
+      zones: zones,
       orders: orders,
+      poolOrders: poolOrders,
+      rider: rider,
+      dispatchMode: (json['dispatchMode'] as String? ?? 'direct').trim(),
     );
   }
 }
 
 class WebSyncException implements Exception {
-  const WebSyncException(this.message);
+  const WebSyncException(this.message, {this.statusCode});
   final String message;
+  final int? statusCode;
+
+  bool get isConflict => statusCode == 409;
 
   @override
   String toString() => message;
@@ -211,7 +329,7 @@ class WebSyncService {
     }
     if (cleanKey.length < 8) {
       throw const WebSyncException(
-          'กรุณากรอก Rider Sync Key จากหน้า "ร้าน & ไรเดอร์" บนเว็บครับ');
+          'กรุณากรอก Rider Sync Key จากหน้าหลังบ้านร้านค้าก่อนครับ');
     }
 
     final uri = Uri.parse('$cleanUrl/api/rider/sync');
@@ -234,13 +352,15 @@ class WebSyncService {
       if (res.statusCode == 401 || res.statusCode == 403) {
         throw WebSyncException(
           body?['error'] as String? ??
-              'รหัสซิงค์ไม่ถูกต้อง กรุณาตรวจสอบ Rider Sync Key บนเว็บครับ',
+              'รหัสซิงค์ไม่ถูกต้อง กรุณาตรวจสอบ Rider Sync Key ในหน้าหลังบ้านครับ',
+          statusCode: res.statusCode,
         );
       }
       if (res.statusCode < 200 || res.statusCode >= 300 || body == null) {
         throw WebSyncException(
           body?['error'] as String? ??
               'เชื่อมต่อเว็บไม่สำเร็จ (HTTP ${res.statusCode})',
+          statusCode: res.statusCode,
         );
       }
       return WebSyncPayload.fromJson(body);
@@ -249,6 +369,98 @@ class WebSyncService {
     } catch (_) {
       throw const WebSyncException(
           'เชื่อมต่อเว็บไม่ได้ กรุณาเช็กอินเทอร์เน็ตหรือ URL เว็บครับ');
+    } finally {
+      if (client == null) {
+        httpClient.close();
+      }
+    }
+  }
+
+  /// Atomically claims an unassigned order from the zone pool for this rider.
+  /// Throws [WebSyncException] with `isConflict == true` (HTTP 409) if another rider grabbed it first.
+  static Future<WebSyncOrder> claimOrder({
+    required String baseUrl,
+    required String syncKey,
+    required String orderId,
+    http.Client? client,
+  }) async {
+    final cleanUrl = normalizeBaseUrl(baseUrl);
+    final cleanKey = syncKey.trim();
+    final cleanOrderId = orderId.trim();
+    if (cleanUrl.isEmpty || cleanKey.length < 8 || cleanOrderId.isEmpty) {
+      throw const WebSyncException('ข้อมูลซิงค์ไม่ครบถ้วน');
+    }
+
+    final uri = Uri.parse(
+        '$cleanUrl/api/rider/orders/${Uri.encodeComponent(cleanOrderId)}/claim');
+    final httpClient = client ?? http.Client();
+    try {
+      final res = await httpClient.post(
+        uri,
+        headers: {
+          'Accept': 'application/json',
+          'Content-Type': 'application/json',
+          'X-Rider-Sync-Key': cleanKey,
+        },
+      ).timeout(const Duration(seconds: 10));
+
+      Map<String, dynamic>? body;
+      try {
+        final decoded = jsonDecode(res.body);
+        if (decoded is Map<String, dynamic>) body = decoded;
+      } catch (_) {}
+
+      if (res.statusCode < 200 || res.statusCode >= 300 || body == null) {
+        throw WebSyncException(
+          body?['error'] as String? ?? 'รับงานไม่สำเร็จ (HTTP ${res.statusCode})',
+          statusCode: res.statusCode,
+        );
+      }
+      final orderMap = body['order'];
+      if (orderMap is Map) {
+        return WebSyncOrder.fromJson(Map<String, dynamic>.from(orderMap));
+      }
+      throw const WebSyncException('ข้อมูลออเดอร์ที่รับไม่สมบูรณ์');
+    } on WebSyncException {
+      rethrow;
+    } catch (_) {
+      throw const WebSyncException('เชื่อมต่อเซิร์ฟเวอร์รับงานไม่ได้ครับ');
+    } finally {
+      if (client == null) {
+        httpClient.close();
+      }
+    }
+  }
+
+  /// Releases a claimed order back to the zone pool so another rider can take it.
+  static Future<bool> releaseOrder({
+    required String baseUrl,
+    required String syncKey,
+    required String orderId,
+    http.Client? client,
+  }) async {
+    final cleanUrl = normalizeBaseUrl(baseUrl);
+    final cleanKey = syncKey.trim();
+    final cleanOrderId = orderId.trim();
+    if (cleanUrl.isEmpty || cleanKey.length < 8 || cleanOrderId.isEmpty) {
+      return false;
+    }
+
+    final uri = Uri.parse(
+        '$cleanUrl/api/rider/orders/${Uri.encodeComponent(cleanOrderId)}/release');
+    final httpClient = client ?? http.Client();
+    try {
+      final res = await httpClient.post(
+        uri,
+        headers: {
+          'Accept': 'application/json',
+          'Content-Type': 'application/json',
+          'X-Rider-Sync-Key': cleanKey,
+        },
+      ).timeout(const Duration(seconds: 10));
+      return res.statusCode >= 200 && res.statusCode < 300;
+    } catch (_) {
+      return false;
     } finally {
       if (client == null) {
         httpClient.close();
