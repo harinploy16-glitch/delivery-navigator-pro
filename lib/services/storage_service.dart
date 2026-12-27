@@ -6,6 +6,8 @@ import '../models/delivery_models.dart';
 
 class PersistedAppState {
   static const String defaultWebSyncUrl =
+      'https://delivery-food-order.cloud.run';
+  static const String _legacyDefaultWebSyncUrl =
       'https://delivery-food-web-796666575268.asia-east1.run.app';
 
   PersistedAppState({
@@ -110,6 +112,10 @@ class StorageService {
       );
 
       final savedWebUrl = (data['webSyncUrl'] as String? ?? '').trim();
+      final resolvedWebUrl = savedWebUrl.isEmpty ||
+              savedWebUrl == PersistedAppState._legacyDefaultWebSyncUrl
+          ? PersistedAppState.defaultWebSyncUrl
+          : savedWebUrl;
 
       return PersistedAppState(
         stops: stops,
@@ -125,9 +131,7 @@ class StorageService {
         sunlightMode: data['sunlightMode'] == true,
         voiceAlertEnabled: data['voiceAlertEnabled'] == true,
         routeSortMode: data['routeSortMode'] as String? ?? 'nearestFirst',
-        webSyncUrl: savedWebUrl.isNotEmpty
-            ? savedWebUrl
-            : PersistedAppState.defaultWebSyncUrl,
+        webSyncUrl: resolvedWebUrl,
         webSyncKey: (data['webSyncKey'] as String? ?? '').trim(),
         webAutoSync: data['webAutoSync'] == true,
         start: parsePt(data['start']),
