@@ -15,9 +15,14 @@ import 'services/intent_bridge.dart';
 import 'services/link_parser.dart';
 import 'services/route_optimizer.dart';
 import 'services/storage_service.dart';
+import 'services/web_sync_service.dart';
 import 'theme/app_theme.dart';
 import 'widgets/batch_order_sheet.dart';
+import 'widgets/client_manager_sheet.dart';
+import 'widgets/customer_book_sheet.dart';
+import 'widgets/load_sequence_sheet.dart';
 import 'widgets/stop_editor_sheet.dart';
+import 'widgets/zone_pool_sheet.dart';
 
 export 'models/delivery_models.dart';
 
@@ -32,20 +37,25 @@ class DeliveryNavigatorApp extends StatefulWidget {
 
 class _DeliveryNavigatorAppState extends State<DeliveryNavigatorApp> {
   ThemeMode _themeMode = ThemeMode.system;
+  bool _sunlightMode = false;
 
   void _setThemeMode(ThemeMode mode) => setState(() => _themeMode = mode);
+  void _setSunlightMode(bool enabled) =>
+      setState(() => _sunlightMode = enabled);
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'Delivery Navigator',
       debugShowCheckedModeBanner: false,
-      themeMode: _themeMode,
-      theme: AppTheme.light(),
+      themeMode: _sunlightMode ? ThemeMode.light : _themeMode,
+      theme: _sunlightMode ? AppTheme.sunlight() : AppTheme.light(),
       darkTheme: AppTheme.dark(),
       home: DeliveryHomePage(
         themeMode: _themeMode,
         onThemeModeChanged: _setThemeMode,
+        sunlightMode: _sunlightMode,
+        onSunlightModeChanged: _setSunlightMode,
       ),
     );
   }
@@ -56,10 +66,14 @@ class DeliveryHomePage extends StatefulWidget {
     super.key,
     required this.themeMode,
     required this.onThemeModeChanged,
+    this.sunlightMode = false,
+    this.onSunlightModeChanged,
   });
 
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode> onThemeModeChanged;
+  final bool sunlightMode;
+  final ValueChanged<bool>? onSunlightModeChanged;
 
   @override
   State<DeliveryHomePage> createState() => _DeliveryHomePageState();
@@ -71,11 +85,19 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
   final MapController _mapController = MapController();
   final TextEditingController _searchCtrl = TextEditingController();
   final TextEditingController _depotCtrl = TextEditingController();
+  final TextEditingController _webSyncUrlCtrl =
+      TextEditingController(text: PersistedAppState.defaultWebSyncUrl);
+  final TextEditingController _webSyncKeyCtrl = TextEditingController();
 
   final List<DeliveryStop> _stops = [];
   final List<DeliveryRound> _history = [];
+  final List<DeliveryClient> _clients = DeliveryClient.defaultClients();
+  final List<SavedCustomer> _savedCustomers = [];
+  String _activeClientId = ''; // '' = รวมทุกเจ้า
+  String _pinningClientId = 'client_1';
   List<LatLng> _roadPolyline = [];
   List<PlaceSearchHit> _searchHits = [];
+  String _searchNotFoundQuery = '';
 
   LatLng? _currentLoc;
   LatLng? _depot;
@@ -88,14 +110,25 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
   bool _usedRealRoads = false;
   double _totalDistKm = 0;
   int _totalDurationMin = 0;
+  RouteSortMode _routeSortMode = RouteSortMode.nearestFirst;
 
-  String _filter = 'all'; // all | pending | delivered | issue
+  bool _keepScreenOn = false;
+  bool _voiceAlertEnabled = false;
+  bool _webAutoSync = false;
+  bool _webSyncing = false;
+  DateTime? _lastWebSyncAt;
+  WebSyncRiderProfile? _webRiderProfile;
+  List<WebSyncOrder> _webPoolOrders = [];
+
+  String _filter = 'all'; // all | timed | pending | delivered | issue
   _PickTarget _pickTarget = _PickTarget.none;
   DeliveryStop? _pendingDraftStop;
   bool _pendingDraftIsEditing = false;
   DeliveryStop? _movingStop;
 
   StreamSubscription<Position>? _gpsSub;
+  Timer? _clockTimer;
+  Timer? _webSyncTimer;
   double _headingDegrees = 0;
   bool _autoFollowGps = false;
   bool _satelliteMode = false;
@@ -106,6 +139,11 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
   void initState() {
     super.initState();
     _initApp();
+    _clockTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted && _stops.any((s) => s.hasTimeLimit)) {
+        setState(() {});
+      }
+    });
   }
 
   Future<void> _initApp() async {
@@ -117,11 +155,334 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
 
   @override
   void dispose() {
+    if (_keepScreenOn) {
+      IntentBridge.setKeepScreenOn(false);
+    }
+    IntentBridge.stopSpeaking();
+    _clockTimer?.cancel();
+    _webSyncTimer?.cancel();
     _gpsSub?.cancel();
     _mapController.dispose();
     _searchCtrl.dispose();
     _depotCtrl.dispose();
+    _webSyncUrlCtrl.dispose();
+    _webSyncKeyCtrl.dispose();
     super.dispose();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Client helpers
+  // ---------------------------------------------------------------------------
+
+  DeliveryClient? _clientById(String id) {
+    if (id.isEmpty) return null;
+    for (final c in _clients) {
+      if (c.id == id) return c;
+    }
+    return null;
+  }
+
+  DeliveryClient? get _activeClient => _clientById(_activeClientId);
+
+  String get _effectiveNewStopClientId {
+    if (_activeClientId.isNotEmpty && _clientById(_activeClientId) != null) {
+      return _activeClientId;
+    }
+    if (_pinningClientId.isNotEmpty && _clientById(_pinningClientId) != null) {
+      return _pinningClientId;
+    }
+    if (_clients.isNotEmpty) return _clients.first.id;
+    return '';
+  }
+
+  List<DeliveryStop> get _clientScopedStops {
+    if (_activeClientId.isEmpty) return _stops;
+    return _stops.where((s) => s.clientId == _activeClientId).toList();
+  }
+
+  int _countStopsForClient(String clientId) =>
+      _stops.where((s) => s.clientId == clientId).length;
+
+  void _selectActiveClient(String clientId) {
+    setState(() {
+      _activeClientId = clientId;
+      if (clientId.isNotEmpty) {
+        _pinningClientId = clientId;
+      }
+      _roadPolyline = [];
+    });
+    _recomputeFallbackSummary();
+    _persist();
+    if (_clientScopedStops.any((s) => s.point != null)) {
+      _fitAllPoints();
+    }
+  }
+
+  Future<void> _openClientManager() async {
+    final counts = <String, int>{
+      for (final c in _clients) c.id: _countStopsForClient(c.id),
+    };
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => ClientManagerSheet(
+        clients: _clients,
+        stopCountsByClient: counts,
+        onChanged: (updated) {
+          final validIds = updated.map((c) => c.id).toSet();
+          setState(() {
+            _clients
+              ..clear()
+              ..addAll(updated);
+            if (_activeClientId.isNotEmpty &&
+                !validIds.contains(_activeClientId)) {
+              _activeClientId = '';
+            }
+            if (_pinningClientId.isNotEmpty &&
+                !validIds.contains(_pinningClientId)) {
+              _pinningClientId = _clients.isNotEmpty ? _clients.first.id : '';
+            }
+            for (final s in _stops) {
+              if (s.clientId.isNotEmpty && !validIds.contains(s.clientId)) {
+                s.clientId = '';
+              }
+            }
+            _roadPolyline = [];
+          });
+          _recomputeFallbackSummary();
+          _persist();
+        },
+      ),
+    );
+  }
+
+  Future<void> _pickClientForStop(DeliveryStop stop) async {
+    if (_clients.isEmpty) {
+      await _openClientManager();
+      return;
+    }
+    final chosen = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.all(12),
+              child: Text(
+                'ย้ายจุด "${stop.displayTitle}" ไปเจ้าไหน?',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style:
+                    const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+              ),
+            ),
+            ..._clients.map(
+              (c) => ListTile(
+                leading: CircleAvatar(
+                  radius: 14,
+                  backgroundColor: Color(c.colorValue),
+                  child: const Icon(Icons.storefront,
+                      size: 14, color: Colors.white),
+                ),
+                title: Text(c.name,
+                    style: const TextStyle(fontWeight: FontWeight.w700)),
+                trailing: stop.clientId == c.id
+                    ? const Icon(Icons.check, color: AppTheme.successEmerald)
+                    : null,
+                onTap: () => Navigator.pop(ctx, c.id),
+              ),
+            ),
+            ListTile(
+              leading: const CircleAvatar(
+                radius: 14,
+                backgroundColor: Colors.grey,
+                child: Icon(Icons.help_outline, size: 14, color: Colors.white),
+              ),
+              title: const Text('ไม่ระบุเจ้า'),
+              trailing: stop.clientId.isEmpty
+                  ? const Icon(Icons.check, color: AppTheme.successEmerald)
+                  : null,
+              onTap: () => Navigator.pop(ctx, ''),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (chosen == null || !mounted) return;
+    setState(() {
+      stop.clientId = chosen;
+      _roadPolyline = [];
+    });
+    _recomputeFallbackSummary();
+    await _persist();
+    final newClient = _clientById(chosen);
+    _toast(newClient != null
+        ? 'ย้ายไป "${newClient.name}" แล้ว'
+        : 'เปลี่ยนเป็น "ไม่ระบุเจ้า" แล้ว');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Customer Book (Auto-Match) & Load Sequence Helpers
+  // ---------------------------------------------------------------------------
+
+  SavedCustomer? _findSavedCustomerByPhone(String rawPhone) {
+    final norm = SavedCustomer.normalizePhone(rawPhone);
+    if (norm.length < 9) return null;
+    for (final c in _savedCustomers) {
+      if (c.phone == norm) return c;
+    }
+    return null;
+  }
+
+  void _upsertSavedCustomerFromStop(
+    DeliveryStop stop, {
+    bool incrementDelivered = false,
+  }) {
+    final pt = stop.point;
+    final normPhone = SavedCustomer.normalizePhone(stop.phone);
+    if (pt == null || normPhone.length < 9) return;
+
+    final idx = _savedCustomers.indexWhere((c) => c.phone == normPhone);
+    final resolvedName = stop.customerName.trim().isNotEmpty
+        ? stop.customerName.trim()
+        : stop.displayTitle;
+    if (idx != -1) {
+      final old = _savedCustomers[idx];
+      _savedCustomers[idx] = old.copyWith(
+        name: resolvedName.isNotEmpty ? resolvedName : old.name,
+        address: stop.address.trim().isNotEmpty ? stop.address.trim() : old.address,
+        lat: pt.latitude,
+        lng: pt.longitude,
+        note: stop.note.trim().isNotEmpty ? stop.note.trim() : old.note,
+        clientId: stop.clientId.isNotEmpty ? stop.clientId : old.clientId,
+        timeConstraintType: stop.hasTimeLimit
+            ? stop.timeConstraintType
+            : old.timeConstraintType,
+        timeWindowStart:
+            stop.hasTimeLimit ? stop.timeWindowStart : old.timeWindowStart,
+        timeWindowEnd:
+            stop.hasTimeLimit ? stop.timeWindowEnd : old.timeWindowEnd,
+        deliveredCount:
+            incrementDelivered ? old.deliveredCount + 1 : old.deliveredCount,
+        updatedAt: DateTime.now(),
+      );
+    } else {
+      _savedCustomers.insert(
+        0,
+        SavedCustomer(
+          id: 'cust_${DateTime.now().microsecondsSinceEpoch}',
+          phone: normPhone,
+          name: resolvedName,
+          address: stop.address.trim(),
+          lat: pt.latitude,
+          lng: pt.longitude,
+          note: stop.note.trim(),
+          clientId: stop.clientId,
+          timeConstraintType: stop.timeConstraintType,
+          timeWindowStart: stop.timeWindowStart,
+          timeWindowEnd: stop.timeWindowEnd,
+          deliveredCount: incrementDelivered ? 1 : 0,
+          updatedAt: DateTime.now(),
+        ),
+      );
+    }
+  }
+
+  Future<void> _openCustomerBook() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => CustomerBookSheet(
+        customers: _savedCustomers,
+        clients: _clients,
+        onAddToRound: (customer) async {
+          if (_stops.length >= 200) {
+            _toast('รอบนี้ครบ 200 จุดแล้ว');
+            return;
+          }
+          final targetClientId = _activeClientId.isNotEmpty
+              ? _activeClientId
+              : (customer.clientId.isNotEmpty
+                  ? customer.clientId
+                  : _effectiveNewStopClientId);
+          final stop = DeliveryStop(
+            id: 'st_book_${DateTime.now().microsecondsSinceEpoch}',
+            clientId: targetClientId,
+            customerName: customer.name,
+            address: customer.address.isNotEmpty
+                ? customer.address
+                : customer.name,
+            phone: customer.phone,
+            note: customer.note,
+            timeConstraintType: customer.timeConstraintType,
+            timeWindowStart: customer.timeWindowStart,
+            timeWindowEnd: customer.timeWindowEnd,
+            lat: customer.lat,
+            lng: customer.lng,
+            hasCustomerInfo: true,
+          );
+          setState(() {
+            _stops.add(stop);
+            _roadPolyline = [];
+            _tab = 0;
+          });
+          _recomputeFallbackSummary();
+          await _persist();
+          _moveMap(customer.point, 15);
+          _toast('เพิ่มลูกค้าประจำ "${customer.name}" ลงรอบส่งแล้ว');
+        },
+        onUpdateCustomer: (updated) {
+          setState(() {
+            final idx = _savedCustomers.indexWhere((c) => c.id == updated.id);
+            if (idx != -1) _savedCustomers[idx] = updated;
+          });
+          _persist();
+        },
+        onDeleteCustomer: (id) {
+          setState(() => _savedCustomers.removeWhere((c) => c.id == id));
+          _persist();
+        },
+      ),
+    );
+  }
+
+  Future<void> _openLoadSequenceSheet() async {
+    final active = _clientScopedStops
+        .where((s) =>
+            s.status == StopStatus.pending || s.status == StopStatus.deferred)
+        .toList();
+    if (active.isEmpty) {
+      _toast('ยังไม่มีจุดรอส่งสำหรับจัดของขึ้นรถครับ');
+      return;
+    }
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => LoadSequenceSheet(
+        activeStops: active,
+        clients: _clients,
+      ),
+    );
+  }
+
+  Future<void> _setKeepScreenOn(bool enabled) async {
+    setState(() => _keepScreenOn = enabled);
+    await IntentBridge.setKeepScreenOn(enabled);
+    await _persist();
+  }
+
+  Future<void> _speakStop(DeliveryStop stop, {int? distanceMeters}) async {
+    final speech = IntentBridge.buildThaiArrivalSpeech(
+      stop,
+      distanceMeters: distanceMeters,
+      clientName: _clientById(stop.clientId)?.name,
+    );
+    await IntentBridge.speakThai(speech);
   }
 
   // ---------------------------------------------------------------------------
@@ -132,6 +493,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     final loaded = await StorageService.load();
     if (loaded == null || !mounted) return;
     widget.onThemeModeChanged(loaded.themeMode);
+    widget.onSunlightModeChanged?.call(loaded.sunlightMode);
     setState(() {
       _stops
         ..clear()
@@ -139,13 +501,35 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
       _history
         ..clear()
         ..addAll(loaded.history);
+      _clients
+        ..clear()
+        ..addAll(loaded.clients);
+      _savedCustomers
+        ..clear()
+        ..addAll(loaded.savedCustomers);
+      _activeClientId = loaded.activeClientId;
+      _pinningClientId = loaded.activeClientId.isNotEmpty
+          ? loaded.activeClientId
+          : (_clients.isNotEmpty ? _clients.first.id : '');
       _vehicle = loaded.vehicle;
       _returnToDepot = loaded.returnToDepot;
+      _keepScreenOn = loaded.keepScreenOn;
+      _voiceAlertEnabled = loaded.voiceAlertEnabled;
+      _routeSortMode = RouteOptimizer.parseSortMode(loaded.routeSortMode);
+      _webSyncUrlCtrl.text = loaded.webSyncUrl.isNotEmpty
+          ? loaded.webSyncUrl
+          : PersistedAppState.defaultWebSyncUrl;
+      _webSyncKeyCtrl.text = loaded.webSyncKey;
+      _webAutoSync = loaded.webAutoSync;
       _currentLoc = loaded.start;
       _depot = loaded.depot;
       _depotCtrl.text = loaded.depotAddress;
     });
+    if (_keepScreenOn) {
+      await IntentBridge.setKeepScreenOn(true);
+    }
     _recomputeFallbackSummary();
+    _configureWebSyncTimer();
   }
 
   Future<void> _persist() async {
@@ -153,12 +537,322 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
       PersistedAppState(
         stops: _stops,
         history: _history,
+        clients: _clients,
+        savedCustomers: _savedCustomers,
+        activeClientId: _activeClientId,
+        keepScreenOn: _keepScreenOn,
+        sunlightMode: widget.sunlightMode,
+        voiceAlertEnabled: _voiceAlertEnabled,
+        routeSortMode: _routeSortMode.name,
+        webSyncUrl: _webSyncUrlCtrl.text.trim().isNotEmpty
+            ? _webSyncUrlCtrl.text.trim()
+            : PersistedAppState.defaultWebSyncUrl,
+        webSyncKey: _webSyncKeyCtrl.text.trim(),
+        webAutoSync: _webAutoSync,
         vehicle: _vehicle,
         returnToDepot: _returnToDepot,
         depotAddress: _depotCtrl.text.trim(),
         themeMode: widget.themeMode,
         start: _currentLoc,
         depot: _depot,
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Two-Way Web Food Order Sync
+  // ---------------------------------------------------------------------------
+
+  bool get _hasWebSyncConfig =>
+      _webSyncUrlCtrl.text.trim().isNotEmpty &&
+      _webSyncKeyCtrl.text.trim().length >= 8;
+
+  void _configureWebSyncTimer() {
+    _webSyncTimer?.cancel();
+    _webSyncTimer = null;
+    if (_webAutoSync && _hasWebSyncConfig) {
+      _webSyncTimer = Timer.periodic(const Duration(seconds: 20), (_) {
+        if (mounted && !_webSyncing) {
+          _syncFromWeb(silent: true);
+        }
+      });
+    }
+  }
+
+  Future<void> _openFoodOrderWeb() async {
+    final normalized = WebSyncService.normalizeBaseUrl(
+      _webSyncUrlCtrl.text.trim().isNotEmpty
+          ? _webSyncUrlCtrl.text.trim()
+          : PersistedAppState.defaultWebSyncUrl,
+    );
+    if (normalized.isEmpty) return;
+    final uri = Uri.tryParse(normalized);
+    if (uri != null) {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    }
+  }
+
+  DeliveryStop _buildStopFromWebOrder(WebSyncOrder order) {
+    String resolvedClientId = '';
+    if (order.clientId.isNotEmpty && _clientById(order.clientId) != null) {
+      resolvedClientId = order.clientId;
+    } else if (order.shopName.isNotEmpty) {
+      final byName = _clients.where((c) => c.name == order.shopName);
+      if (byName.isNotEmpty) {
+        resolvedClientId = byName.first.id;
+      }
+    }
+    if (resolvedClientId.isEmpty) {
+      resolvedClientId = _effectiveNewStopClientId;
+    }
+
+    return DeliveryStop(
+      id: 'web_${order.id}',
+      webOrderId: order.id,
+      webOrderCode: order.orderCode,
+      clientId: resolvedClientId,
+      address: order.address.isNotEmpty
+          ? order.address
+          : (order.shopName.isNotEmpty
+              ? 'ออเดอร์ ${order.shopName}'
+              : 'ออเดอร์จากเว็บ'),
+      customerName: order.customerName,
+      phone: order.phone,
+      codAmount: order.codAmount,
+      parcelCount: order.parcelCount,
+      hasCustomerInfo: true,
+      note: order.fullNote,
+      lat: order.lat,
+      lng: order.lng,
+      timeConstraintType: order.timeConstraintType,
+      timeWindowStart: order.timeWindowStart,
+      timeWindowEnd: order.timeWindowEnd,
+    );
+  }
+
+  Future<WebSyncPayload?> _syncFromWeb({bool silent = false}) async {
+    if (_webSyncing) return null;
+    if (!_hasWebSyncConfig) {
+      if (!silent) {
+        _toast('กรุณากรอก Rider Sync Key ในหน้า "ตั้งค่า" ก่อนซิงค์ครับ');
+        setState(() => _tab = 3);
+      }
+      return null;
+    }
+
+    final prevMyZonePoolIds = _webPoolOrders
+        .where((o) => o.inMyZone)
+        .map((o) => o.id)
+        .toSet();
+
+    setState(() => _webSyncing = true);
+    try {
+      final payload = await WebSyncService.fetchOrders(
+        baseUrl: _webSyncUrlCtrl.text,
+        syncKey: _webSyncKeyCtrl.text,
+      );
+      if (!mounted) return null;
+
+      var addedCount = 0;
+      var updatedClients = false;
+
+      setState(() {
+        // 1. Sync shops into DeliveryClient list (match by clientId)
+        for (final shop in payload.shops) {
+          final targetId =
+              shop.clientId.isNotEmpty ? shop.clientId : 'web_shop_${shop.id}';
+          final existingIdx = _clients.indexWhere((c) => c.id == targetId);
+          if (existingIdx == -1) {
+            _clients.add(
+              DeliveryClient(
+                id: targetId,
+                name: shop.name,
+                colorValue: shop.colorValue,
+              ),
+            );
+            updatedClients = true;
+          } else {
+            final existing = _clients[existingIdx];
+            if (existing.name == 'ลูกค้าเจ้าที่ 1' ||
+                existing.name == 'ลูกค้าเจ้าที่ 2') {
+              existing.name = shop.name;
+              existing.colorValue = shop.colorValue;
+              updatedClients = true;
+            }
+          }
+        }
+
+        // 2. Import my assigned active orders not already in queue
+        final existingWebIds = _stops
+            .where((s) => s.webOrderId.isNotEmpty)
+            .map((s) => s.webOrderId)
+            .toSet();
+
+        for (final order in payload.orders) {
+          if (!order.isActiveForRider) continue;
+          if (existingWebIds.contains(order.id)) continue;
+
+          _stops.add(_buildStopFromWebOrder(order));
+          existingWebIds.add(order.id);
+          addedCount++;
+        }
+
+        _webRiderProfile = payload.rider;
+        _webPoolOrders = payload.poolOrders
+            .where((o) => !existingWebIds.contains(o.id))
+            .toList();
+        _lastWebSyncAt = DateTime.now();
+      });
+
+      if (addedCount > 0 || updatedClients) {
+        _recomputeFallbackSummary();
+        await _persist();
+      }
+
+      final newPoolInMyZone = _webPoolOrders
+          .where((o) => o.inMyZone && !prevMyZonePoolIds.contains(o.id))
+          .length;
+
+      if (addedCount > 0) {
+        _toast('🆕 ซิงค์เข้ามา $addedCount ออเดอร์ใหม่เข้าคิวของคุณแล้ว!');
+        if (_voiceAlertEnabled) {
+          IntentBridge.speakThai(
+              'มีออเดอร์อาหารใหม่เข้ามา $addedCount ออเดอร์ครับ');
+        }
+      } else if (newPoolInMyZone > 0) {
+        _toast(
+            '📥 มีงานรอคัดในโซนใหม่ $newPoolInMyZone รายการ! กดปุ่ม "คัดงานโซน" เพื่อเลือกวิ่งได้เลย');
+        if (_voiceAlertEnabled) {
+          IntentBridge.speakThai(
+              'มีงานใหม่รอคัดในโซน $newPoolInMyZone รายการครับ');
+        }
+      } else if (!silent) {
+        final myZoneWaiting = _webPoolOrders.where((o) => o.inMyZone).length;
+        if (myZoneWaiting > 0) {
+          _toast(
+              'ซิงค์แล้ว • มีงานรอคัดในโซน $myZoneWaiting รายการ (กดปุ่ม "คัดงานโซน" เพื่อเลือก)');
+        } else {
+          _toast('ซิงค์เว็บเรียบร้อย • ยังไม่มีออเดอร์ใหม่ครับ');
+        }
+      }
+      return payload;
+    } on WebSyncException catch (e) {
+      if (!silent) _toast(e.message);
+      return null;
+    } finally {
+      if (mounted) {
+        setState(() => _webSyncing = false);
+      }
+    }
+  }
+
+  Future<void> _openZonePoolSheet() async {
+    if (!_hasWebSyncConfig) {
+      _toast('กรุณากรอก Rider Sync Key ส่วนตัวในหน้า "ตั้งค่า" ก่อนครับ');
+      setState(() => _tab = 3);
+      return;
+    }
+    await _syncFromWeb(silent: true);
+    if (!mounted) return;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => ZonePoolSheet(
+        poolOrders: _webPoolOrders,
+        riderProfile: _webRiderProfile,
+        currentLocation: _currentLoc,
+        onRefresh: () async {
+          await _syncFromWeb(silent: true);
+          return _webPoolOrders;
+        },
+        onClaimOrders: _claimWebOrders,
+      ),
+    );
+  }
+
+  Future<List<String>> _claimWebOrders(List<WebSyncOrder> selected) async {
+    final claimedIds = <String>[];
+    String? conflictMsg;
+
+    for (final ord in selected) {
+      try {
+        final claimed = await WebSyncService.claimOrder(
+          baseUrl: _webSyncUrlCtrl.text,
+          syncKey: _webSyncKeyCtrl.text,
+          orderId: ord.id,
+        );
+        claimedIds.add(ord.id);
+        if (!mounted) continue;
+        setState(() {
+          if (!_stops.any((s) => s.webOrderId == claimed.id)) {
+            _stops.add(_buildStopFromWebOrder(claimed));
+          }
+          _webPoolOrders.removeWhere((p) => p.id == ord.id);
+        });
+      } on WebSyncException catch (e) {
+        conflictMsg = e.message;
+        if (e.isConflict && mounted) {
+          setState(() {
+            _webPoolOrders.removeWhere((p) => p.id == ord.id);
+          });
+        }
+      }
+    }
+
+    if (claimedIds.isNotEmpty) {
+      _recomputeFallbackSummary();
+      await _persist();
+    }
+
+    if (claimedIds.isNotEmpty && conflictMsg == null) {
+      _toast('✅ รับ ${claimedIds.length} งานเข้าคิวส่งเรียบร้อย!');
+    } else if (claimedIds.isNotEmpty && conflictMsg != null) {
+      _toast('รับเข้าคิวแล้ว ${claimedIds.length} งาน • $conflictMsg');
+    } else if (conflictMsg != null) {
+      _toast(conflictMsg);
+    }
+
+    return claimedIds;
+  }
+
+  Future<void> _releaseWebOrder(DeliveryStop stop) async {
+    if (!stop.isWebOrder || !_hasWebSyncConfig) return;
+    final ok = await WebSyncService.releaseOrder(
+      baseUrl: _webSyncUrlCtrl.text,
+      syncKey: _webSyncKeyCtrl.text,
+      orderId: stop.webOrderId,
+    );
+    if (!mounted) return;
+    if (ok) {
+      setState(() {
+        _stops.removeWhere((s) => s.id == stop.id);
+      });
+      _recomputeFallbackSummary();
+      await _persist();
+      _toast('ปล่อยงาน "${stop.displayTitle}" คืนโซนให้ไรเดอร์อื่นรับแทนแล้ว');
+      unawaited(_syncFromWeb(silent: true));
+    } else {
+      _toast('ปล่อยงานคืนโซนไม่สำเร็จ กรุณาเช็กอินเทอร์เน็ตครับ');
+    }
+  }
+
+  void _pushWebOrderStatus(
+    DeliveryStop stop,
+    String status, {
+    PaymentMethod? paymentMethod,
+    String? note,
+  }) {
+    if (!stop.isWebOrder || !_hasWebSyncConfig) return;
+    unawaited(
+      WebSyncService.pushOrderStatus(
+        baseUrl: _webSyncUrlCtrl.text,
+        syncKey: _webSyncKeyCtrl.text,
+        orderId: stop.webOrderId,
+        status: status,
+        paymentMethod: paymentMethod,
+        note: note,
       ),
     );
   }
@@ -177,11 +871,13 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
   }
 
   String _formatMoney(double v) {
-    final whole = v.round().toString();
-    return whole.replaceAllMapped(
-      RegExp(r'(\d)(?=(\d{3})+(?!\d))'),
-      (m) => '${m[1]},',
-    );
+    final whole = v.round();
+    final isNeg = whole < 0;
+    final digits = whole.abs().toString().replaceAllMapped(
+          RegExp(r'(\d)(?=(\d{3})+(?!\d))'),
+          (m) => '${m[1]},',
+        );
+    return isNeg ? '-$digits' : digits;
   }
 
   // ---------------------------------------------------------------------------
@@ -197,6 +893,9 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     });
 
     try {
+      final targetClientId = _effectiveNewStopClientId;
+      final targetClientName = _clientById(targetClientId)?.name;
+
       final lines = rawText
           .split(RegExp(r'[\n\r]+'))
           .map((s) => s.trim())
@@ -216,14 +915,19 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
             _stops.add(
               DeliveryStop(
                 id: 'st_${DateTime.now().microsecondsSinceEpoch}_$added',
+                clientId: targetClientId,
                 customerName: parsed.name,
                 address: parsed.address,
                 phone: parsed.phone,
                 codAmount: parsed.codAmount,
                 hasCustomerInfo: parsed.phone.isNotEmpty ||
                     parsed.codAmount > 0 ||
-                    parsed.note.isNotEmpty,
+                    parsed.note.isNotEmpty ||
+                    parsed.hasTimeLimit,
                 note: parsed.note,
+                timeConstraintType: parsed.timeConstraintType,
+                timeWindowStart: parsed.timeWindowStart,
+                timeWindowEnd: parsed.timeWindowEnd,
                 lat: parsed.point!.latitude,
                 lng: parsed.point!.longitude,
               ),
@@ -240,11 +944,13 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
         _recomputeFallbackSummary();
         await _persist();
         _fitAllPoints();
-        _toast('เพิ่มพิกัดอัตโนมัติ $added จุดแล้ว');
+        _toast(
+          'เพิ่มพิกัดอัตโนมัติ $added จุด${targetClientName != null ? ' ($targetClientName)' : ''}แล้ว',
+        );
         return;
       }
 
-      // Single pin / chat message -> auto-save immediately if coords found (continuous workflow)
+      // Single pin / chat message -> auto-save immediately if coords found or auto-matched from Customer Book
       final parsed = await LinkParser.parseAsync(rawText);
       if (!mounted) return;
       setState(() {
@@ -252,18 +958,43 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
         _busyText = '';
       });
 
+      final matchedCustomer = parsed.point == null
+          ? _findSavedCustomerByPhone(parsed.phone)
+          : null;
+
       final draft = DeliveryStop(
         id: 'st_${DateTime.now().microsecondsSinceEpoch}',
-        customerName: parsed.name,
-        address: parsed.address,
-        phone: parsed.phone,
+        clientId: targetClientId,
+        customerName: parsed.name.isNotEmpty
+            ? parsed.name
+            : (matchedCustomer?.name ?? ''),
+        address: parsed.address.isNotEmpty
+            ? parsed.address
+            : (matchedCustomer?.address ?? ''),
+        phone: parsed.phone.isNotEmpty
+            ? parsed.phone
+            : (matchedCustomer?.phone ?? ''),
         codAmount: parsed.codAmount,
         hasCustomerInfo: parsed.phone.isNotEmpty ||
             parsed.codAmount > 0 ||
-            parsed.note.isNotEmpty,
-        note: parsed.note,
-        lat: parsed.point?.latitude,
-        lng: parsed.point?.longitude,
+            parsed.note.isNotEmpty ||
+            parsed.hasTimeLimit ||
+            matchedCustomer != null,
+        note: parsed.note.isNotEmpty
+            ? parsed.note
+            : (matchedCustomer?.note ?? ''),
+        timeConstraintType: parsed.hasTimeLimit
+            ? parsed.timeConstraintType
+            : (matchedCustomer?.timeConstraintType ??
+                DeliveryTimeConstraintType.none),
+        timeWindowStart: parsed.hasTimeLimit
+            ? parsed.timeWindowStart
+            : (matchedCustomer?.timeWindowStart ?? ''),
+        timeWindowEnd: parsed.hasTimeLimit
+            ? parsed.timeWindowEnd
+            : (matchedCustomer?.timeWindowEnd ?? ''),
+        lat: parsed.point?.latitude ?? matchedCustomer?.lat,
+        lng: parsed.point?.longitude ?? matchedCustomer?.lng,
       );
 
       if (draft.point != null) {
@@ -281,7 +1012,13 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
         _recomputeFallbackSummary();
         await _persist();
         _moveMap(draft.point!, 15);
-        _showQuickAddedSnack(draft, _stops.length);
+        if (matchedCustomer != null) {
+          _toast(
+            '✨ จับคู่ลูกค้าประจำ "${matchedCustomer.name}" พร้อมพิกัดอัตโนมัติแล้ว!',
+          );
+        } else {
+          _showQuickAddedSnack(draft, _clientScopedStops.length);
+        }
       } else {
         _toast('ไม่พบพิกัดในข้อความ สามารถแตะเลือกบนแผนที่ได้ครับ');
         await _openStopEditor(initial: draft, isEditing: false);
@@ -322,7 +1059,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     final pts = <LatLng>[
       if (_currentLoc != null) _currentLoc!,
       if (_depot != null && _returnToDepot) _depot!,
-      ..._stops.where((s) => s.point != null).map((s) => s.point!),
+      ..._clientScopedStops.where((s) => s.point != null).map((s) => s.point!),
     ];
     if (pts.isEmpty) return;
     if (pts.length == 1) {
@@ -340,7 +1077,10 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     } catch (_) {}
   }
 
-  Future<void> _captureCurrentLocation({bool silent = false}) async {
+  Future<bool> _captureCurrentLocation({
+    bool silent = false,
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
     if (!silent) {
       setState(() {
         _busy = true;
@@ -350,7 +1090,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     try {
       if (!await Geolocator.isLocationServiceEnabled()) {
         if (!silent) _toast('กรุณาเปิด GPS ของโทรศัพท์');
-        return;
+        return false;
       }
       var perm = await Geolocator.checkPermission();
       if (perm == LocationPermission.denied && !silent) {
@@ -359,23 +1099,26 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
       if (perm == LocationPermission.denied ||
           perm == LocationPermission.deniedForever) {
         if (!silent) _toast('ยังไม่ได้อนุญาตให้เข้าถึงตำแหน่ง GPS');
-        return;
+        return false;
       }
       final pos = await Geolocator.getCurrentPosition(
-        locationSettings: const LocationSettings(
+        locationSettings: LocationSettings(
           accuracy: LocationAccuracy.high,
-          timeLimit: Duration(seconds: 8),
+          timeLimit: timeout,
         ),
       );
-      if (!mounted) return;
+      if (!mounted) return false;
       setState(() => _currentLoc = LatLng(pos.latitude, pos.longitude));
+      _recomputeFallbackSummary();
       await _persist();
       if (!silent) {
         _moveMap(_currentLoc!, 15);
         _toast('อัปเดตตำแหน่งปัจจุบันแล้ว');
       }
+      return true;
     } catch (_) {
       if (!silent) _toast('ไม่สามารถจับตำแหน่ง GPS ได้ในขณะนี้');
+      return false;
     } finally {
       if (!silent && mounted) {
         setState(() {
@@ -406,11 +1149,13 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
         final next = _nextPendingStop;
         String? approaching;
         var shouldVibrate = false;
+        int? approachingMeters;
 
         if (next != null && next.point != null) {
           final distM = RouteOptimizer.haversineKm(pt, next.point!) * 1000.0;
           if (distM <= 100.0) {
             approaching = next.id;
+            approachingMeters = distM.round();
             if (!_announcedArrivalIds.contains(next.id)) {
               _announcedArrivalIds.add(next.id);
               shouldVibrate = true;
@@ -432,6 +1177,9 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
         if (shouldVibrate && next != null) {
           HapticFeedback.heavyImpact();
           _toast('ใกล้ถึงจุดส่ง "${next.displayTitle}" (<100 ม.) แล้วครับ');
+          if (_voiceAlertEnabled) {
+            _speakStop(next, distanceMeters: approachingMeters);
+          }
         }
       }, onError: (_) {});
     } catch (_) {}
@@ -447,6 +1195,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
   DeliveryStop? _findDuplicateStop({
     required LatLng? point,
     String phone = '',
+    String clientId = '',
     double maxMeters = 35.0,
     String? excludeId,
   }) {
@@ -454,6 +1203,12 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     for (final s in _stops) {
       if (excludeId != null && s.id == excludeId) continue;
       if (s.status == StopStatus.delivered || s.status == StopStatus.failed) {
+        continue;
+      }
+      // Do not merge orders belonging to different clients so their COD stays separate
+      if (clientId.isNotEmpty &&
+          s.clientId.isNotEmpty &&
+          s.clientId != clientId) {
         continue;
       }
       final sPhone = s.phone.replaceAll(RegExp(r'\D'), '');
@@ -475,6 +1230,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     final dup = _findDuplicateStop(
       point: incoming.point,
       phone: incoming.phone,
+      clientId: incoming.clientId,
       maxMeters: maxMeters,
     );
     if (dup == null || !mounted) return false;
@@ -522,36 +1278,140 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     return false;
   }
 
+  LatLng? get _searchBiasPoint {
+    if (_currentLoc != null) return _currentLoc;
+    try {
+      return _mapController.camera.center;
+    } catch (_) {
+      for (final s in _clientScopedStops) {
+        if (s.point != null) return s.point;
+      }
+      return null;
+    }
+  }
+
+  /// Uses Android's built-in Google Play Services Geocoder (free, no API key)
+  /// to find Thai shops, villages, and alleys that OSM/Nominatim may miss.
+  Future<List<PlaceSearchHit>> _deviceGeocodeSearch(String term) async {
+    try {
+      final hasCountry =
+          term.contains('ไทย') || term.toLowerCase().contains('thailand');
+      final queryWithCountry = hasCountry ? term : '$term ประเทศไทย';
+      var locs = await locationFromAddress(queryWithCountry)
+          .timeout(const Duration(seconds: 5));
+      if (locs.isEmpty && queryWithCountry != term) {
+        locs = await locationFromAddress(term)
+            .timeout(const Duration(seconds: 4));
+      }
+      if (locs.isEmpty) return [];
+
+      final hits = <PlaceSearchHit>[];
+      for (final loc in locs.take(3)) {
+        // Keep results within Thailand geographic bounds
+        if (loc.latitude < 5.5 ||
+            loc.latitude > 20.6 ||
+            loc.longitude < 97.2 ||
+            loc.longitude > 105.8) {
+          continue;
+        }
+        var sub =
+            'พิกัด ${loc.latitude.toStringAsFixed(5)}, ${loc.longitude.toStringAsFixed(5)}';
+        try {
+          final marks = await placemarkFromCoordinates(
+            loc.latitude,
+            loc.longitude,
+          ).timeout(const Duration(seconds: 3));
+          if (marks.isNotEmpty) {
+            final m = marks.first;
+            final parts = <String?>[
+              m.street,
+              m.subLocality,
+              m.locality,
+              m.administrativeArea,
+            ]
+                .whereType<String>()
+                .map((e) => e.trim())
+                .where((e) => e.isNotEmpty)
+                .toSet()
+                .toList();
+            if (parts.isNotEmpty) sub = parts.join(', ');
+          }
+        } catch (_) {}
+        hits.add(
+          PlaceSearchHit(
+            title: term,
+            subtitle: sub,
+            point: LatLng(loc.latitude, loc.longitude),
+            source: 'Google',
+          ),
+        );
+      }
+      return hits;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<void> _openGoogleMapsSearch(String query) async {
+    final q = query.trim();
+    if (q.isEmpty) return;
+    final uri = Uri.https('www.google.com', '/maps/search/', {
+      'api': '1',
+      'query': q,
+    });
+    if (await launchUrl(uri, mode: LaunchMode.externalApplication)) {
+      _toast(
+          'เจอตำแหน่งใน Google Maps แล้ว กด "แชร์" → เลือก Delivery Navigator ได้เลยครับ!');
+    } else {
+      _toast('ไม่สามารถเปิด Google Maps ได้');
+    }
+  }
+
   Future<void> _searchPlaces() async {
     final q = _searchCtrl.text.trim();
     if (q.isEmpty) {
-      setState(() => _searchHits = []);
+      setState(() {
+        _searchHits = [];
+        _searchNotFoundQuery = '';
+      });
       return;
     }
+    FocusScope.of(context).unfocus();
     setState(() {
       _busy = true;
-      _busyText = 'กำลังค้นหาสถานที่...';
+      _busyText = 'กำลังค้นหาสถานที่ (Google + OSM + ลูกค้าประจำ)...';
+      _searchNotFoundQuery = '';
     });
-    final hits = await LinkParser.searchPlaces(q);
+    final hits = await LinkParser.searchPlaces(
+      q,
+      limit: 8,
+      biasPoint: _searchBiasPoint,
+      savedCustomers: _savedCustomers,
+      deviceGeocoder: _deviceGeocodeSearch,
+    );
     if (!mounted) return;
     setState(() {
       _searchHits = hits;
+      _searchNotFoundQuery = hits.isEmpty ? q : '';
       _busy = false;
       _busyText = '';
     });
     if (hits.isEmpty) {
-      _toast('ไม่พบสถานที่ "$q" ลองพิมพ์ให้สั้นลงครับ');
+      _toast('ไม่พบ "$q" — กดปุ่มค้นใน Google Maps ด้านล่างได้เลยครับ');
     }
   }
 
   void _showQuickAddedSnack(DeliveryStop stop, int stopNumber,
       {bool showUndo = false}) {
     if (!mounted) return;
+    final client = _clientById(stop.clientId);
+    final clientSuffix = client != null ? ' [${client.name}]' : '';
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
         SnackBar(
-          content: Text('ปักหมุดจุดที่ $stopNumber: ${stop.displayTitle}'),
+          content:
+              Text('ปักหมุดจุดที่ $stopNumber$clientSuffix: ${stop.displayTitle}'),
           behavior: SnackBarBehavior.floating,
           duration: const Duration(seconds: 3),
           action: showUndo
@@ -612,8 +1472,11 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
   }
 
   Future<void> _onMapTap(LatLng point) async {
-    if (_searchHits.isNotEmpty) {
-      setState(() => _searchHits = []);
+    if (_searchHits.isNotEmpty || _searchNotFoundQuery.isNotEmpty) {
+      setState(() {
+        _searchHits = [];
+        _searchNotFoundQuery = '';
+      });
     }
     if (_pickTarget == _PickTarget.none) return;
 
@@ -666,11 +1529,15 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
       return;
     }
 
-    final nextNum = _stops.length + 1;
+    final targetClientId = _effectiveNewStopClientId;
+    final nextNum = targetClientId.isNotEmpty
+        ? _countStopsForClient(targetClientId) + 1
+        : _stops.length + 1;
     final coordLabel =
         'พิกัด ${point.latitude.toStringAsFixed(5)}, ${point.longitude.toStringAsFixed(5)}';
     final stop = DeliveryStop(
       id: 'st_${DateTime.now().microsecondsSinceEpoch}',
+      clientId: targetClientId,
       customerName: 'จุดที่ $nextNum',
       address: coordLabel,
       lat: point.latitude,
@@ -687,7 +1554,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     });
     _recomputeFallbackSummary();
     await _persist();
-    _showQuickAddedSnack(stop, nextNum, showUndo: true);
+    _showQuickAddedSnack(stop, _clientScopedStops.length, showUndo: true);
     _fillAddressInBackground(stop);
   }
 
@@ -696,35 +1563,63 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
   // ---------------------------------------------------------------------------
 
   Future<void> _openBatchOrderSheet() async {
-    if (_stops.isEmpty) {
+    if (_stops.isEmpty && _savedCustomers.isEmpty) {
       _toast('กรุณามาร์กจุดบนแผนที่ก่อน แล้วค่อยวางหลายออเดอร์ครับ');
       return;
     }
-    final mapped = await showModalBottomSheet<Map<int, ParsedBatchOrder>>(
+    final autoCreatedStops = <DeliveryStop>[];
+    final mapped = await showModalBottomSheet<Map<String, ParsedBatchOrder>>(
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
-      builder: (_) => BatchOrderSheet(stops: _stops),
+      builder: (_) => BatchOrderSheet(
+        stops: _stops,
+        clients: _clients,
+        initialClientId: _activeClientId,
+        savedCustomers: _savedCustomers,
+        onAutoMatchedNewStops: (list) => autoCreatedStops.addAll(list),
+      ),
     );
-    if (mapped == null || mapped.isEmpty || !mounted) return;
+    if (!mounted) return;
+    if ((mapped == null || mapped.isEmpty) && autoCreatedStops.isEmpty) return;
 
+    var updatedCount = 0;
     setState(() {
-      for (final entry in mapped.entries) {
-        final idx = entry.key;
-        final order = entry.value;
-        if (idx >= 0 && idx < _stops.length) {
-          final s = _stops[idx];
+      if (mapped != null) {
+        for (final s in _stops) {
+          final order = mapped[s.id];
+          if (order == null) continue;
           s.customerName = order.title;
           s.address = order.address;
           if (order.phone.isNotEmpty) s.phone = order.phone;
           s.codAmount = order.codAmount;
           if (order.note.isNotEmpty) s.note = order.note;
+          if (order.hasTimeLimit) {
+            s.timeConstraintType = order.timeConstraintType;
+            s.timeWindowStart = order.timeWindowStart;
+            s.timeWindowEnd = order.timeWindowEnd;
+          }
           s.hasCustomerInfo = true;
+          updatedCount++;
         }
       }
+      if (autoCreatedStops.isNotEmpty) {
+        final room = math.max(0, 200 - _stops.length);
+        _stops.addAll(autoCreatedStops.take(room));
+        _roadPolyline = [];
+      }
     });
+    _recomputeFallbackSummary();
     await _persist();
-    _toast('อัปเดตข้อมูลลูกค้าลงหมุด ${mapped.length} จุดเรียบร้อยแล้ว!');
+    if (autoCreatedStops.isNotEmpty) {
+      _fitAllPoints();
+    }
+    final parts = <String>[
+      if (updatedCount > 0) 'จับคู่ลงหมุด $updatedCount จุด',
+      if (autoCreatedStops.isNotEmpty)
+        'สร้างหมุดลูกค้าประจำอัตโนมัติ ${autoCreatedStops.length} จุด',
+    ];
+    _toast('${parts.join(' + ')} เรียบร้อยแล้ว!');
   }
 
   Future<void> _openStopEditor({
@@ -738,6 +1633,9 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
       builder: (_) => StopEditorSheet(
         initialStop: initial,
         isEditing: isEditing,
+        clients: _clients,
+        defaultClientId: _effectiveNewStopClientId,
+        savedCustomers: _savedCustomers,
       ),
     );
     if (result == null || !mounted) return;
@@ -780,12 +1678,37 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
       if (result.stop!.point != null) {
         _moveMap(result.stop!.point!, 14.5);
       }
-      _toast(isEditing ? 'อัปเดตจุดส่งแล้ว' : 'เพิ่มจุด "${result.stop!.displayTitle}" แล้ว');
+      _toast(isEditing
+          ? 'อัปเดตจุดส่งแล้ว'
+          : 'เพิ่มจุด "${result.stop!.displayTitle}" แล้ว');
     }
   }
 
+  DeliveryStop? get _nearestActiveStop {
+    final loc = _currentLoc;
+    if (loc == null) return null;
+    final active = _clientScopedStops.where((s) =>
+        (s.status == StopStatus.pending || s.status == StopStatus.deferred) &&
+        s.point != null);
+    return RouteOptimizer.findNearestStop(loc, active);
+  }
+
+  double? _distanceFromMeKm(DeliveryStop stop) {
+    final loc = _currentLoc;
+    final pt = stop.point;
+    if (loc == null || pt == null) return null;
+    return RouteOptimizer.haversineKm(loc, pt);
+  }
+
+  String _formatDistanceThai(double km) {
+    if (km < 1.0) {
+      return '${(km * 1000).round()} ม.';
+    }
+    return '${km.toStringAsFixed(1)} กม.';
+  }
+
   void _recomputeFallbackSummary() {
-    final active = _stops
+    final active = _clientScopedStops
         .where((s) =>
             s.status != StopStatus.delivered &&
             s.status != StopStatus.failed &&
@@ -797,26 +1720,167 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
       return;
     }
     var dist = 0.0;
+    var cumMin = 0;
     var prev = _currentLoc ?? active.first.point!;
+    final speedKmPerMin = (_vehicle == 'car' ? 24.0 : 30.0) / 60.0;
     for (final s in active) {
       final d = RouteOptimizer.haversineKm(prev, s.point!);
       dist += d;
-      s.legDistanceKm ??= d;
+      cumMin += math.max(1, (d / speedKmPerMin).round());
+      s.legDistanceKm = d;
+      s.etaMinutes = cumMin;
       prev = s.point!;
     }
     if (_returnToDepot && _depot != null) {
-      dist += RouteOptimizer.haversineKm(prev, _depot!);
+      final d = RouteOptimizer.haversineKm(prev, _depot!);
+      dist += d;
+      cumMin += math.max(1, (d / speedKmPerMin).round());
     }
     _totalDistKm = dist;
-    _totalDurationMin = (dist / (_vehicle == 'car' ? 24.0 : 30.0) * 60).round();
+    _totalDurationMin = cumMin;
   }
 
-  Future<void> _optimizeRoute() async {
-    final active = _stops
+  Future<void> _showOptimizeRoutePicker() async {
+    final active = _clientScopedStops
         .where((s) =>
             s.status == StopStatus.pending || s.status == StopStatus.deferred)
         .toList();
-    final finished = _stops
+    if (active.isEmpty) {
+      _toast('ไม่มีจุดที่รอจัดส่งครับ');
+      return;
+    }
+    final timedCount = active.where((s) => s.hasTimeLimit).length;
+
+    final chosen = await showModalBottomSheet<RouteSortMode>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.alt_route, color: AppTheme.primaryPurple),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: Text(
+                      'เลือกวิธีเรียงเส้นทาง',
+                      style:
+                          TextStyle(fontSize: 16.5, fontWeight: FontWeight.w800),
+                    ),
+                  ),
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: (_currentLoc != null
+                              ? AppTheme.successEmerald
+                              : AppTheme.codAmber)
+                          .withAlpha(32),
+                      borderRadius: BorderRadius.circular(99),
+                    ),
+                    child: Text(
+                      _currentLoc != null ? '📍 มี GPS ปัจจุบัน' : '⚠️ รอจับ GPS',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: _currentLoc != null
+                            ? AppTheme.successEmerald
+                            : Colors.amber.shade900,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              const Text(
+                'ระบบจะอัปเดตพิกัด GPS สดของคุณก่อนคำนวณเส้นทางทุกครั้งครับ',
+                style: TextStyle(fontSize: 12, color: Colors.grey),
+              ),
+              const SizedBox(height: 10),
+              _routeModeTile(
+                ctx: ctx,
+                mode: RouteSortMode.nearestFirst,
+                icon: Icons.near_me_rounded,
+                iconColor: AppTheme.successEmerald,
+                title: 'ใกล้ตัวเราที่สุดก่อน (แนะนำ)',
+                subtitle: 'ส่งจุดที่ใกล้ตำแหน่ง GPS ปัจจุบันไล่ไปทีละจุด ไม่ข้ามจุดใกล้',
+              ),
+              const SizedBox(height: 6),
+              _routeModeTile(
+                ctx: ctx,
+                mode: RouteSortMode.deadlineFirst,
+                icon: Icons.schedule_rounded,
+                iconColor: AppTheme.urgentRose,
+                title: timedCount > 0
+                    ? 'เน้นส่งทันเวลาจำกัดก่อน ($timedCount จุดมี ⏰)'
+                    : 'เน้นส่งทันเวลาจำกัดก่อน',
+                subtitle:
+                    'จัดจุดใกล้ครบเวลาขึ้นมาก่อน แล้วเรียงจุดที่เหลือตามระยะใกล้สุด',
+              ),
+              const SizedBox(height: 6),
+              _routeModeTile(
+                ctx: ctx,
+                mode: RouteSortMode.shortestTotal,
+                icon: Icons.auto_awesome,
+                iconColor: AppTheme.primaryPurple,
+                title: 'รวมระยะทางทั้งรอบสั้นสุด (OSRM)',
+                subtitle:
+                    'คำนวณเส้นทางรวมทั้งรอบให้ประหยัดน้ำมันที่สุด (อาจไม่เริ่มจุดใกล้สุด)',
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (chosen == null || !mounted) return;
+    await _optimizeRoute(mode: chosen);
+  }
+
+  Widget _routeModeTile({
+    required BuildContext ctx,
+    required RouteSortMode mode,
+    required IconData icon,
+    required Color iconColor,
+    required String title,
+    required String subtitle,
+  }) {
+    final selected = _routeSortMode == mode;
+    return Card(
+      margin: EdgeInsets.zero,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(
+          color: selected ? iconColor : Colors.black.withAlpha(22),
+          width: selected ? 1.8 : 1,
+        ),
+      ),
+      child: ListTile(
+        leading: CircleAvatar(
+          backgroundColor: iconColor.withAlpha(32),
+          child: Icon(icon, color: iconColor, size: 20),
+        ),
+        title: Text(title, style: const TextStyle(fontWeight: FontWeight.w800)),
+        subtitle: Text(subtitle, style: const TextStyle(fontSize: 12)),
+        trailing: selected
+            ? Icon(Icons.check_circle, color: iconColor)
+            : const Icon(Icons.chevron_right, color: Colors.grey),
+        onTap: () => Navigator.pop(ctx, mode),
+      ),
+    );
+  }
+
+  Future<void> _optimizeRoute({RouteSortMode? mode}) async {
+    final selectedMode = mode ?? _routeSortMode;
+    final scoped = _clientScopedStops;
+    final active = scoped
+        .where((s) =>
+            s.status == StopStatus.pending || s.status == StopStatus.deferred)
+        .toList();
+    final finished = scoped
         .where((s) =>
             s.status == StopStatus.delivered || s.status == StopStatus.failed)
         .toList();
@@ -832,13 +1896,17 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     }
 
     setState(() {
+      _routeSortMode = selectedMode;
       _busy = true;
-      _busyText = 'กำลังคำนวณเส้นทางถนนจริง...';
+      _busyText = 'กำลังจับ GPS สดและคำนวณเส้นทาง...';
     });
 
-    if (_currentLoc == null) {
-      await _captureCurrentLocation(silent: true);
-    }
+    // Always attempt a fresh live GPS fix so we don't optimize from stale coordinates!
+    final gotFreshGps = await _captureCurrentLocation(
+      silent: true,
+      timeout: const Duration(seconds: 5),
+    );
+    final usedFallbackFirstStop = _currentLoc == null;
     final origin = _currentLoc ?? active.first.point!;
 
     final result = await RouteOptimizer.optimizeWithRealRoads(
@@ -847,14 +1915,25 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
       depot: _depot,
       returnToDepot: _returnToDepot,
       vehicle: _vehicle,
+      mode: selectedMode,
     );
 
     if (!mounted) return;
     setState(() {
-      _stops
-        ..clear()
-        ..addAll(result.orderedStops)
-        ..addAll(finished);
+      if (_activeClientId.isEmpty) {
+        _stops
+          ..clear()
+          ..addAll(result.orderedStops)
+          ..addAll(finished);
+      } else {
+        final otherClients =
+            _stops.where((s) => s.clientId != _activeClientId).toList();
+        _stops
+          ..clear()
+          ..addAll(result.orderedStops)
+          ..addAll(finished)
+          ..addAll(otherClients);
+      }
       _roadPolyline = result.roadPolyline;
       _totalDistKm = result.totalDistanceKm;
       _totalDurationMin = result.totalDurationMinutes;
@@ -865,10 +1944,16 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
 
     await _persist();
     _fitAllPoints();
+    final scopeTag =
+        _activeClient != null ? ' (${_activeClient!.name})' : '';
+    final modeLabel = RouteOptimizer.sortModeLabel(selectedMode);
+    final gpsWarn = usedFallbackFirstStop
+        ? ' • ⚠️ ไม่พบ GPS จึงเริ่มจากจุดแรกแทน'
+        : (!gotFreshGps ? ' • ใช้พิกัด GPS ล่าสุด' : '');
     _toast(
       result.usedRealRoads
-          ? 'เรียงเส้นทางตามถนนจริงแล้ว (${result.totalDistanceKm.toStringAsFixed(1)} กม. • ~${result.totalDurationMinutes} นาที)'
-          : 'เรียงลำดับใกล้สุดแล้ว (โหมดออฟไลน์ 2-Opt)',
+          ? 'เรียงแบบ "$modeLabel" แล้ว$scopeTag (${result.totalDistanceKm.toStringAsFixed(1)} กม. • ~${result.totalDurationMinutes} นาที)$gpsWarn'
+          : 'เรียงแบบ "$modeLabel" แล้ว$scopeTag (${result.totalDistanceKm.toStringAsFixed(1)} กม.)$gpsWarn',
     );
   }
 
@@ -881,6 +1966,9 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     if (dest == null) {
       _toast('จุดหมายนี้ยังไม่มีพิกัด');
       return;
+    }
+    if (stop != null && stop.isWebOrder && stop.status == StopStatus.pending) {
+      _pushWebOrderStatus(stop, 'delivering');
     }
     final mode = _vehicle == 'car' ? 'driving' : 'two-wheeler';
     final uri = Uri.parse(
@@ -895,7 +1983,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
   }
 
   Future<void> _navigateMultiStop() async {
-    final pending = _stops
+    final pending = _clientScopedStops
         .where((s) =>
             (s.status == StopStatus.pending ||
                 s.status == StopStatus.deferred) &&
@@ -996,9 +2084,15 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
       stop.paymentMethod = chosenPayment;
       stop.completedAt = DateTime.now();
       if (_approachingStopId == stop.id) _approachingStopId = null;
+      _upsertSavedCustomerFromStop(stop, incrementDelivered: true);
     });
     _recomputeFallbackSummary();
     await _persist();
+    _pushWebOrderStatus(
+      stop,
+      'delivered',
+      paymentMethod: chosenPayment,
+    );
 
     if (!mounted) return;
     final next = _nextPendingStop;
@@ -1020,6 +2114,58 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                 stop.status = prevStatus;
                 stop.completedAt = prevCompletedAt;
                 stop.paymentMethod = prevPayment;
+              });
+              _recomputeFallbackSummary();
+              await _persist();
+              _pushWebOrderStatus(
+                stop,
+                'delivering',
+                paymentMethod: prevPayment,
+              );
+            },
+          ),
+        ),
+      );
+  }
+
+  Future<void> _deferStop(DeliveryStop stop) async {
+    final prevStatus = stop.status;
+    final prevIndex = _stops.indexOf(stop);
+
+    setState(() {
+      stop.status = StopStatus.deferred;
+      if (_approachingStopId == stop.id) _approachingStopId = null;
+      if (prevIndex >= 0 && prevIndex < _stops.length - 1) {
+        _stops.removeAt(prevIndex);
+        _stops.add(stop);
+      }
+    });
+    _recomputeFallbackSummary();
+    await _persist();
+
+    if (!mounted) return;
+    final next = _nextPendingStop;
+    final msg = next == null || next.id == stop.id
+        ? 'เลื่อนส่ง "${stop.displayTitle}" ไว้ท้ายคิวแล้ว'
+        : 'เลื่อนส่ง "${stop.displayTitle}" แล้ว • จุดถัดไป: ${next.displayTitle}';
+
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(msg),
+          behavior: SnackBarBehavior.floating,
+          duration: const Duration(seconds: 5),
+          action: SnackBarAction(
+            label: 'เลิกทำ',
+            onPressed: () async {
+              setState(() {
+                stop.status = prevStatus;
+                final currentIdx = _stops.indexOf(stop);
+                if (currentIdx >= 0 && prevIndex >= 0) {
+                  _stops.removeAt(currentIdx);
+                  _stops.insert(prevIndex.clamp(0, _stops.length), stop);
+                }
               });
               _recomputeFallbackSummary();
               await _persist();
@@ -1069,10 +2215,14 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     });
     _recomputeFallbackSummary();
     await _persist();
+    _pushWebOrderStatus(stop, 'failed', note: chosen);
     _toast('บันทึกส่งไม่สำเร็จ: $chosen');
   }
 
   Future<void> _showStopMenu(DeliveryStop stop) async {
+    final client = _clientById(stop.clientId);
+    final canSaveCustomer = stop.point != null &&
+        SavedCustomer.normalizePhone(stop.phone).length >= 9;
     await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
@@ -1080,25 +2230,100 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
         child: Wrap(
           children: [
             ListTile(
-              title: Text(
-                stop.displayTitle,
-                style: const TextStyle(fontWeight: FontWeight.bold),
+              title: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      stop.displayTitle,
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                  if (client != null) ...[
+                    const SizedBox(width: 6),
+                    _buildClientBadge(client.id),
+                  ],
+                ],
               ),
-              subtitle: Text(
-                [
-                  if (stop.phone.isNotEmpty) 'โทร: ${stop.phone}',
-                  if (stop.codAmount > 0) 'COD: ฿${_formatMoney(stop.codAmount)}',
-                  if (stop.note.isNotEmpty) stop.note,
-                ].join(' • '),
+              subtitle: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (stop.hasTimeLimit) ...[
+                    const SizedBox(height: 4),
+                    _buildTimeLimitBadge(stop),
+                  ],
+                  if (stop.phone.isNotEmpty ||
+                      stop.codAmount > 0 ||
+                      stop.note.isNotEmpty) ...[
+                    const SizedBox(height: 3),
+                    Text(
+                      [
+                        if (stop.phone.isNotEmpty) 'โทร: ${stop.phone}',
+                        if (stop.codAmount > 0)
+                          'COD: ฿${_formatMoney(stop.codAmount)}',
+                        if (stop.note.isNotEmpty) stop.note,
+                      ].join(' • '),
+                    ),
+                  ],
+                ],
               ),
             ),
             const Divider(height: 1),
+            ListTile(
+              leading: Icon(
+                Icons.storefront_outlined,
+                color: client != null
+                    ? Color(client.colorValue)
+                    : AppTheme.primaryPurple,
+              ),
+              title: Text(
+                client != null
+                    ? 'เปลี่ยนเจ้า / ย้ายลูกค้า (ตอนนี้: ${client.name})'
+                    : 'ระบุเจ้า / ลูกค้าที่ใช้บริการ',
+              ),
+              onTap: () {
+                Navigator.pop(ctx);
+                _pickClientForStop(stop);
+              },
+            ),
             ListTile(
               leading: const Icon(Icons.edit_outlined, color: Colors.amber),
               title: const Text('เพิ่มรายละเอียด / แก้ไขข้อมูล (ชื่อ-เบอร์-COD)'),
               onTap: () {
                 Navigator.pop(ctx);
                 _openStopEditor(initial: stop, isEditing: true);
+              },
+            ),
+            if (stop.isWebOrder &&
+                stop.status != StopStatus.delivered &&
+                _hasWebSyncConfig)
+              ListTile(
+                leading: const Icon(Icons.undo_rounded, color: Colors.orange),
+                title: const Text('ปล่อยงานคืนโซน (ให้ไรเดอร์อื่นรับแทน)'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _releaseWebOrder(stop);
+                },
+              ),
+            if (canSaveCustomer)
+              ListTile(
+                leading: const Icon(Icons.contacts_outlined,
+                    color: AppTheme.successEmerald),
+                title: const Text('บันทึกลงสมุดลูกค้าประจำ'),
+                onTap: () async {
+                  Navigator.pop(ctx);
+                  setState(() => _upsertSavedCustomerFromStop(stop));
+                  await _persist();
+                  _toast('บันทึก "${stop.displayTitle}" ลงสมุดลูกค้าประจำแล้ว');
+                },
+              ),
+            ListTile(
+              leading: const Icon(Icons.volume_up_outlined,
+                  color: AppTheme.primaryPurple),
+              title: const Text('อ่านข้อมูลจุดส่งด้วยเสียงภาษาไทย'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _speakStop(stop);
               },
             ),
             ListTile(
@@ -1151,10 +2376,9 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
             ListTile(
               leading: const Icon(Icons.pause_circle, color: Colors.orange),
               title: const Text('พักไว้ / เลื่อนส่ง'),
-              onTap: () async {
+              onTap: () {
                 Navigator.pop(ctx);
-                setState(() => stop.status = StopStatus.deferred);
-                await _persist();
+                _deferStop(stop);
               },
             ),
             ListTile(
@@ -1172,132 +2396,501 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
   }
 
   Future<void> _finishRound() async {
-    if (_stops.isEmpty) return;
-    final fuelCtrl = TextEditingController();
-    final extraCtrl = TextEditingController();
+    final initialScoped = _clientScopedStops;
+    if (initialScoped.isEmpty) return;
 
-    final cashTotal = _stops
-        .where((s) =>
-            s.status == StopStatus.delivered &&
-            (s.paymentMethod == PaymentMethod.cash ||
-                (s.paymentMethod == PaymentMethod.none && s.codAmount > 0)))
-        .fold<double>(0, (sum, s) => sum + s.codAmount);
-    final transferTotal = _stops
-        .where((s) =>
-            s.status == StopStatus.delivered &&
-            s.paymentMethod == PaymentMethod.transfer)
-        .fold<double>(0, (sum, s) => sum + s.codAmount);
+    var fuelText = '';
+    var extraText = '';
 
-    final ok = await showDialog<bool>(
+    // Distinct clients that actually have stops in _stops (preserving order)
+    final presentClientIds = <String>[];
+    for (final s in _stops) {
+      if (!presentClientIds.contains(s.clientId)) {
+        presentClientIds.add(s.clientId);
+      }
+    }
+
+    // Pre-filled custom fee values per present client from client's default rate
+    final feeTexts = <String, String>{};
+    for (final cid in presentClientIds) {
+      final c = _clientById(cid);
+      final delCount = _stops
+          .where((s) => s.clientId == cid && s.status == StopStatus.delivered)
+          .length;
+      final autoFee = c != null ? c.calculateFee(delCount) : 0.0;
+      feeTexts[cid] = autoFee > 0 ? autoFee.round().toString() : '';
+    }
+
+    final canPickScope =
+        _activeClientId.isEmpty && presentClientIds.length > 1;
+    var selectedScopeId = _activeClientId; // '' = all, or specific clientId
+
+    final chosenScope = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('ปิดรอบวิ่ง & บันทึกบัญชี?'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'ส่งสำเร็จ $_deliveredCount/${_stops.length} จุด\n'
-                '💵 เงินสด: ฿${_formatMoney(cashTotal)}\n'
-                '📱 เงินโอน: ฿${_formatMoney(transferTotal)}\n'
-                '💰 รวม COD: ฿${_formatMoney(_codCollected)}',
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final targetStops = selectedScopeId.isEmpty
+              ? _stops
+              : _stops.where((s) => s.clientId == selectedScopeId).toList();
+          final targetClientIds = selectedScopeId.isEmpty
+              ? presentClientIds
+              : <String>[selectedScopeId];
+          final delivered = targetStops
+              .where((s) => s.status == StopStatus.delivered)
+              .length;
+          final cashTotal = targetStops
+              .where((s) =>
+                  s.status == StopStatus.delivered &&
+                  (s.paymentMethod == PaymentMethod.cash ||
+                      (s.paymentMethod == PaymentMethod.none &&
+                          s.codAmount > 0)))
+              .fold<double>(0, (sum, s) => sum + s.codAmount);
+          final transferTotal = targetStops
+              .where((s) =>
+                  s.status == StopStatus.delivered &&
+                  s.paymentMethod == PaymentMethod.transfer)
+              .fold<double>(0, (sum, s) => sum + s.codAmount);
+          final cod = cashTotal + transferTotal;
+          final targetClient = _clientById(selectedScopeId);
+
+          var totalCustomFee = 0.0;
+          for (final cid in targetClientIds) {
+            final raw = (feeTexts[cid] ?? '').replaceAll(',', '').trim();
+            final parsed = double.tryParse(raw) ?? 0;
+            if (parsed > 0) totalCustomFee += parsed;
+          }
+          final netToRemitTotal = cod - totalCustomFee;
+          final fuelPreview =
+              double.tryParse(fuelText.replaceAll(',', '').trim()) ?? 0;
+          final extraPreview =
+              double.tryParse(extraText.replaceAll(',', '').trim()) ?? 0;
+          final totalExpPreview = fuelPreview + extraPreview;
+
+          return AlertDialog(
+            title: Text(
+              targetClient != null
+                  ? 'ปิดรอบ "${targetClient.name}"?'
+                  : 'ปิดรอบวิ่ง & บันทึกบัญชี?',
+            ),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (canPickScope) ...[
+                    const Text(
+                      'เลือกขอบเขตที่จะปิดรอบ:',
+                      style: TextStyle(fontSize: 12, color: Colors.grey),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        ChoiceChip(
+                          label: Text('รวมทุกเจ้า (${_stops.length})',
+                              style: const TextStyle(fontSize: 12)),
+                          selected: selectedScopeId.isEmpty,
+                          visualDensity: VisualDensity.compact,
+                          onSelected: (_) =>
+                              setDialogState(() => selectedScopeId = ''),
+                        ),
+                        ..._clients
+                            .where((c) => presentClientIds.contains(c.id))
+                            .map((c) {
+                          final cnt = _countStopsForClient(c.id);
+                          return ChoiceChip(
+                            avatar: Icon(Icons.circle,
+                                size: 10, color: Color(c.colorValue)),
+                            label: Text('${c.name} ($cnt)',
+                                style: const TextStyle(fontSize: 12)),
+                            selected: selectedScopeId == c.id,
+                            selectedColor: Color(c.colorValue).withAlpha(45),
+                            visualDensity: VisualDensity.compact,
+                            onSelected: (_) =>
+                                setDialogState(() => selectedScopeId = c.id),
+                          );
+                        }),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+                  Text(
+                    'ส่งสำเร็จ $delivered/${targetStops.length} จุด\n'
+                    '💵 เงินสด: ฿${_formatMoney(cashTotal)}\n'
+                    '📱 เงินโอน: ฿${_formatMoney(transferTotal)}\n'
+                    '💰 รวม COD: ฿${_formatMoney(cod)}',
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 10),
+                  const Divider(height: 12),
+                  const Text(
+                    'ค่ารอบจัดส่ง (กำหนดเองได้ • หักออกจากยอดแต่ละเจ้า):',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.grey,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  ...targetClientIds.map((cid) {
+                    final c = _clientById(cid);
+                    final name = c?.name ?? 'ไม่ระบุเจ้า';
+                    final color =
+                        c != null ? Color(c.colorValue) : AppTheme.primaryPurple;
+                    final cStops =
+                        _stops.where((s) => s.clientId == cid).toList();
+                    final cDel = cStops
+                        .where((s) => s.status == StopStatus.delivered)
+                        .length;
+                    final cCod = cStops
+                        .where((s) => s.status == StopStatus.delivered)
+                        .fold<double>(0, (sum, s) => sum + s.codAmount);
+                    final cFee = double.tryParse(
+                            (feeTexts[cid] ?? '').replaceAll(',', '').trim()) ??
+                        0;
+                    final cleanFee = cFee > 0 ? cFee : 0.0;
+                    final cNet = cCod - cleanFee;
+                    final rateHint = c != null && c.feeRate > 0
+                        ? ' • ${c.feeLabel}'
+                        : '';
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          TextFormField(
+                            key: ValueKey('finish_fee_$cid'),
+                            initialValue: feeTexts[cid],
+                            keyboardType: TextInputType.number,
+                            onChanged: (v) =>
+                                setDialogState(() => feeTexts[cid] = v),
+                            decoration: InputDecoration(
+                              labelText:
+                                  'ค่ารอบ $name ($cDel/${cStops.length} จุด$rateHint)',
+                              hintText: 'กรอกค่ารอบ (บาท)',
+                              suffixText: '฿',
+                              prefixIcon: Icon(
+                                Icons.two_wheeler,
+                                size: 18,
+                                color: color,
+                              ),
+                              border: const OutlineInputBorder(),
+                              isDense: true,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            'COD ฿${_formatMoney(cCod)} - ค่ารอบ ฿${_formatMoney(cleanFee)} = คืนร้าน ฿${_formatMoney(cNet)}',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: cNet >= 0
+                                  ? AppTheme.primaryPurple
+                                  : AppTheme.urgentRose,
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+                  if (totalCustomFee > 0) ...[
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: AppTheme.primaryPurple.withAlpha(20),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: AppTheme.primaryPurple.withAlpha(65),
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '🛵 ค่ารอบรวม: ฿${_formatMoney(totalCustomFee)}',
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          Text(
+                            '🏦 ยอดสุทธิส่งคืนร้านรวม: ฿${_formatMoney(netToRemitTotal)}',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w800,
+                              color: netToRemitTotal >= 0
+                                  ? AppTheme.successEmerald
+                                  : AppTheme.urgentRose,
+                            ),
+                          ),
+                          if (totalExpPreview > 0)
+                            Text(
+                              '💼 รายได้สุทธิไรเดอร์ (ค่ารอบ-จ่าย): ฿${_formatMoney(totalCustomFee - totalExpPreview)}',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: AppTheme.primaryPurple,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+                  TextFormField(
+                    initialValue: fuelText,
+                    keyboardType: TextInputType.number,
+                    onChanged: (v) => setDialogState(() => fuelText = v),
+                    decoration: const InputDecoration(
+                      labelText: 'ค่าน้ำมันรอบนี้ (บาท - ไม่บังคับ)',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  TextFormField(
+                    initialValue: extraText,
+                    keyboardType: TextInputType.number,
+                    onChanged: (v) => setDialogState(() => extraText = v),
+                    decoration: const InputDecoration(
+                      labelText: 'ค่าใช้จ่ายอื่น / ทางด่วน (บาท)',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    targetClient != null
+                        ? 'จะบันทึกและเคลียร์เฉพาะรายการของ "${targetClient.name}" (ออเดอร์ของเจ้าอื่นจะยังคงอยู่ครับ)'
+                        : 'รายการทั้งหมดจะถูกเก็บไว้ในแท็บ "ประวัติ & บัญชี COD" และสามารถแชร์สรุปยอดหักค่ารอบแยกเจ้าได้ครับ',
+                    style: const TextStyle(fontSize: 12, color: Colors.grey),
+                  ),
+                ],
               ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: fuelCtrl,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(
-                  labelText: 'ค่าน้ำมันรอบนี้ (บาท - ไม่บังคับ)',
-                  border: OutlineInputBorder(),
-                  isDense: true,
-                ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('ยกเลิก'),
               ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: extraCtrl,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(
-                  labelText: 'ค่าใช้จ่ายอื่น / ทางด่วน (บาท)',
-                  border: OutlineInputBorder(),
-                  isDense: true,
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, selectedScopeId),
+                child: Text(
+                  targetClient != null
+                      ? 'ปิดรอบ ${targetClient.name}'
+                      : 'ปิดรอบเลย',
                 ),
               ),
             ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('ยกเลิก'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('ปิดรอบเลย'),
-          ),
-        ],
+          );
+        },
       ),
     );
-    final fuelCost = double.tryParse(fuelCtrl.text.replaceAll(',', '')) ?? 0;
-    final extraExpense = double.tryParse(extraCtrl.text.replaceAll(',', '')) ?? 0;
-    fuelCtrl.dispose();
-    extraCtrl.dispose();
-    if (ok != true) return;
+
+    if (chosenScope == null) return;
+
+    final fuelCost = double.tryParse(fuelText.replaceAll(',', '')) ?? 0;
+    final extraExpense = double.tryParse(extraText.replaceAll(',', '')) ?? 0;
+
+    final savedFees = <String, double>{};
+    var savedTotalFee = 0.0;
+    final scopeIds =
+        chosenScope.isEmpty ? presentClientIds : <String>[chosenScope];
+    for (final cid in scopeIds) {
+      final raw = (feeTexts[cid] ?? '').replaceAll(',', '').trim();
+      final v = double.tryParse(raw) ?? 0;
+      if (v > 0) {
+        savedFees[cid] = v;
+        savedTotalFee += v;
+      }
+    }
+
+    final closingStops = chosenScope.isEmpty
+        ? _stops.map((s) => s.copyWith()).toList()
+        : _stops
+            .where((s) => s.clientId == chosenScope)
+            .map((s) => s.copyWith())
+            .toList();
+    if (closingStops.isEmpty) return;
+
+    final closingClient = _clientById(chosenScope);
+    final nameSnapshot = <String, String>{};
+    for (final s in closingStops) {
+      if (s.clientId.isNotEmpty) {
+        final c = _clientById(s.clientId);
+        if (c != null) nameSnapshot[c.id] = c.name;
+      }
+    }
 
     final round = DeliveryRound(
       id: 'rd_${DateTime.now().millisecondsSinceEpoch}',
       finishedAt: DateTime.now(),
-      stops: _stops.map((s) => s.copyWith()).toList(),
-      totalDistanceKm: _totalDistKm,
+      stops: closingStops,
+      totalDistanceKm: chosenScope == _activeClientId ? _totalDistKm : 0,
       fuelCost: fuelCost,
       extraExpense: extraExpense,
+      roundFee: savedTotalFee,
+      clientFees: savedFees,
+      clientId: chosenScope,
+      clientName: closingClient?.name ?? '',
+      clientNames: nameSnapshot,
     );
+
     setState(() {
       _history.insert(0, round);
-      _stops.clear();
+      if (chosenScope.isEmpty) {
+        _stops.clear();
+      } else {
+        _stops.removeWhere((s) => s.clientId == chosenScope);
+      }
       _roadPolyline = [];
-      _totalDistKm = 0;
-      _totalDurationMin = 0;
       _approachingStopId = null;
       _announcedArrivalIds.clear();
       _tab = 1;
     });
+    _recomputeFallbackSummary();
     await _persist();
-    _toast('บันทึกประวัติรอบวิ่งเรียบร้อยแล้ว');
+    _toast(
+      closingClient != null
+          ? 'ปิดรอบ "${closingClient.name}" และบันทึกยอด COD แล้ว'
+          : 'บันทึกประวัติรอบวิ่งเรียบร้อยแล้ว',
+    );
   }
 
   // ---------------------------------------------------------------------------
-  // Computed getters
+  // Computed getters (scoped to active client or all clients)
   // ---------------------------------------------------------------------------
 
   DeliveryStop? get _nextPendingStop {
-    for (final s in _stops) {
+    final scoped = _clientScopedStops;
+    for (final s in scoped) {
       if (s.status == StopStatus.pending) return s;
     }
-    for (final s in _stops) {
+    for (final s in scoped) {
       if (s.status == StopStatus.deferred) return s;
     }
     return null;
   }
 
   int get _deliveredCount =>
-      _stops.where((s) => s.status == StopStatus.delivered).length;
-  double get _codTotal => _stops.fold(0, (sum, s) => sum + s.codAmount);
-  double get _codCollected => _stops
+      _clientScopedStops.where((s) => s.status == StopStatus.delivered).length;
+  double get _codTotal =>
+      _clientScopedStops.fold(0, (sum, s) => sum + s.codAmount);
+  double get _codCollected => _clientScopedStops
       .where((s) => s.status == StopStatus.delivered)
       .fold(0, (sum, s) => sum + s.codAmount);
 
   List<DeliveryStop> get _filteredStops {
+    final scoped = _clientScopedStops;
     return switch (_filter) {
-      'pending' => _stops.where((s) => s.status == StopStatus.pending).toList(),
+      'timed' => scoped.where((s) => s.hasTimeLimit).toList(),
+      'pending' => scoped.where((s) => s.status == StopStatus.pending).toList(),
       'delivered' =>
-        _stops.where((s) => s.status == StopStatus.delivered).toList(),
-      'issue' => _stops
+        scoped.where((s) => s.status == StopStatus.delivered).toList(),
+      'issue' => scoped
           .where((s) =>
               s.status == StopStatus.failed || s.status == StopStatus.deferred)
           .toList(),
-      _ => _stops,
+      _ => scoped,
     };
+  }
+
+  (DeliveryStop, TimeLimitStatus)? _mostUrgentTimedStop(
+      List<DeliveryStop> stops) {
+    (DeliveryStop, TimeLimitStatus)? best;
+    for (final s in stops) {
+      if (s.status != StopStatus.pending && s.status != StopStatus.deferred) {
+        continue;
+      }
+      final st = s.evaluateTimeLimit();
+      if (st == null) continue;
+      if (st.urgency != TimeUrgency.overdue &&
+          st.urgency != TimeUrgency.urgent) {
+        continue;
+      }
+      if (best == null || st.minutesRemaining < best.$2.minutesRemaining) {
+        best = (s, st);
+      }
+    }
+    return best;
+  }
+
+  Widget _buildTimeLimitBadge(DeliveryStop stop) {
+    if (!stop.hasTimeLimit) return const SizedBox.shrink();
+    final isDone =
+        stop.status == StopStatus.delivered || stop.status == StopStatus.failed;
+    final st = isDone ? null : stop.evaluateTimeLimit();
+    final riskyEta = !isDone && stop.isEtaRisky();
+
+    final Color fg;
+    final Color bg;
+    final IconData icon;
+    final String text;
+
+    if (isDone || st == null) {
+      fg = Colors.grey.shade700;
+      bg = Colors.grey.withAlpha(28);
+      icon = Icons.schedule;
+      text = 'จำกัดเวลา: ${stop.timeLimitLabel}';
+    } else {
+      switch (st.urgency) {
+        case TimeUrgency.overdue:
+          fg = Colors.white;
+          bg = AppTheme.urgentRose;
+          icon = Icons.alarm_off;
+        case TimeUrgency.urgent:
+          fg = Colors.white;
+          bg = AppTheme.urgentRose;
+          icon = Icons.alarm_on;
+        case TimeUrgency.soon:
+          fg = Colors.orange.shade900;
+          bg = AppTheme.codAmber.withAlpha(48);
+          icon = Icons.hourglass_bottom;
+        case TimeUrgency.waiting:
+          fg = Colors.blue.shade800;
+          bg = Colors.blue.withAlpha(32);
+          icon = Icons.schedule;
+        case TimeUrgency.normal:
+          fg = AppTheme.primaryPurple;
+          bg = AppTheme.primaryPurple.withAlpha(26);
+          icon = Icons.schedule;
+      }
+      text = riskyEta
+          ? '${st.label} • ⚠️ ETA ~${stop.etaMinutes}น.'
+          : st.label;
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: fg == Colors.white ? bg : fg.withAlpha(110),
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 13, color: fg),
+          const SizedBox(width: 4),
+          Flexible(
+            child: Text(
+              text,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w800,
+                color: fg,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   Color _statusColor(StopStatus s) => switch (s) {
@@ -1313,6 +2906,57 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
         StopStatus.deferred => 'พักไว้',
         StopStatus.failed => 'ไม่สำเร็จ',
       };
+
+  Widget _buildClientBadge(
+    String clientId, {
+    bool compact = false,
+    bool onDarkBg = false,
+    bool showFeeRate = false,
+  }) {
+    final client = _clientById(clientId);
+    final color = client != null ? Color(client.colorValue) : Colors.grey;
+    final baseName = client?.name ?? 'ไม่ระบุเจ้า';
+    final label = showFeeRate && client != null && client.feeRate > 0
+        ? '$baseName (${client.feeLabel})'
+        : baseName;
+    return Container(
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 6 : 8,
+        vertical: compact ? 1.5 : 2.5,
+      ),
+      decoration: BoxDecoration(
+        color: onDarkBg ? Colors.white.withAlpha(235) : color.withAlpha(32),
+        borderRadius: BorderRadius.circular(99),
+        border: Border.all(
+          color: onDarkBg ? Colors.white : color.withAlpha(130),
+          width: 1,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: compact ? 7 : 8,
+            height: compact ? 7 : 8,
+            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+          ),
+          const SizedBox(width: 4),
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: compact ? 10.5 : 11.5,
+                fontWeight: FontWeight.w700,
+                color: color,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 
   // ---------------------------------------------------------------------------
   // Map Layers
@@ -1357,46 +3001,129 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
         ),
       );
     }
-    for (var i = 0; i < _stops.length; i++) {
-      final stop = _stops[i];
+    final scoped = _clientScopedStops;
+    for (var i = 0; i < scoped.length; i++) {
+      final stop = scoped[i];
       if (stop.point == null) continue;
       final unpaired = _isUnpairedPin(stop);
+      final client = _clientById(stop.clientId);
+      final baseColor = client != null
+          ? Color(client.colorValue)
+          : _statusColor(stop.status);
+      final pinColor = stop.status == StopStatus.delivered
+          ? baseColor.withAlpha(185)
+          : baseColor;
+
+      IconData? statusOverlayIcon;
+      Color? statusOverlayBg;
+      if (stop.status == StopStatus.delivered) {
+        statusOverlayIcon = Icons.check;
+        statusOverlayBg = AppTheme.successEmerald;
+      } else if (stop.status == StopStatus.failed) {
+        statusOverlayIcon = Icons.close;
+        statusOverlayBg = AppTheme.urgentRose;
+      } else if (stop.status == StopStatus.deferred) {
+        statusOverlayIcon = Icons.pause;
+        statusOverlayBg = AppTheme.codAmber;
+      }
+
+      final activeTimeSt = (stop.status == StopStatus.pending ||
+              stop.status == StopStatus.deferred)
+          ? stop.evaluateTimeLimit()
+          : null;
+      final isUrgentPin = activeTimeSt != null &&
+          (activeTimeSt.urgency == TimeUrgency.overdue ||
+              activeTimeSt.urgency == TimeUrgency.urgent);
+
+      final diameter = unpaired ? 38.0 : 34.0;
       markers.add(
         Marker(
           point: stop.point!,
-          width: unpaired ? 40 : 36,
-          height: unpaired ? 40 : 36,
+          width: 44,
+          height: 44,
           child: GestureDetector(
             onTap: () => _showStopMenu(stop),
-            child: Container(
+            child: Stack(
               alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: _statusColor(stop.status),
-                shape: BoxShape.circle,
-                border: Border.all(
-                  color: unpaired ? Colors.amberAccent : Colors.white,
-                  width: unpaired ? 3.8 : 2.5,
+              clipBehavior: Clip.none,
+              children: [
+                Container(
+                  width: diameter,
+                  height: diameter,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: pinColor,
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: isUrgentPin
+                          ? AppTheme.urgentRose
+                          : unpaired
+                              ? Colors.amberAccent
+                              : Colors.white,
+                      width: (unpaired || isUrgentPin) ? 3.5 : 2.5,
+                    ),
+                    boxShadow: unpaired
+                        ? const [
+                            BoxShadow(
+                              color: Colors.amber,
+                              blurRadius: 8,
+                              spreadRadius: 1.5,
+                            ),
+                          ]
+                        : const [
+                            BoxShadow(color: Colors.black38, blurRadius: 5),
+                          ],
+                  ),
+                  child: Text(
+                    '${i + 1}',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 13,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
                 ),
-                boxShadow: unpaired
-                    ? const [
-                        BoxShadow(
-                          color: Colors.amber,
-                          blurRadius: 8,
-                          spreadRadius: 1.5,
-                        ),
-                      ]
-                    : const [
-                        BoxShadow(color: Colors.black38, blurRadius: 5),
-                      ],
-              ),
-              child: Text(
-                '${i + 1}',
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 13,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
+                if (statusOverlayIcon != null && statusOverlayBg != null)
+                  Positioned(
+                    right: 1,
+                    top: 1,
+                    child: Container(
+                      width: 16,
+                      height: 16,
+                      decoration: BoxDecoration(
+                        color: statusOverlayBg,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: Colors.white, width: 1.5),
+                      ),
+                      child: Icon(
+                        statusOverlayIcon,
+                        size: 10,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                if (activeTimeSt != null)
+                  Positioned(
+                    right: 0,
+                    bottom: 0,
+                    child: Container(
+                      width: 16,
+                      height: 16,
+                      decoration: BoxDecoration(
+                        color: isUrgentPin
+                            ? AppTheme.urgentRose
+                            : AppTheme.codAmber,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: Colors.white, width: 1.5),
+                      ),
+                      child: const Icon(
+                        Icons.schedule,
+                        size: 10,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+              ],
             ),
           ),
         ),
@@ -1406,20 +3133,23 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
   }
 
   List<Polyline> _buildPolylines() {
+    final activeColor = _activeClient != null
+        ? Color(_activeClient!.colorValue)
+        : (_usedRealRoads
+            ? AppTheme.brightPurple
+            : AppTheme.primaryPurple.withAlpha(200));
     if (_roadPolyline.length >= 2) {
       return [
         Polyline(
           points: _roadPolyline,
-          color: _usedRealRoads
-              ? AppTheme.brightPurple
-              : AppTheme.primaryPurple.withAlpha(200),
+          color: activeColor,
           strokeWidth: 5.0,
         ),
       ];
     }
     final pts = <LatLng>[
       if (_currentLoc != null) _currentLoc!,
-      ..._stops
+      ..._clientScopedStops
           .where((s) =>
               (s.status == StopStatus.pending ||
                   s.status == StopStatus.deferred) &&
@@ -1431,7 +3161,10 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
     return [
       Polyline(
         points: pts,
-        color: AppTheme.brightPurple.withAlpha(155),
+        color: (_activeClient != null
+                ? Color(_activeClient!.colorValue)
+                : AppTheme.brightPurple)
+            .withAlpha(155),
         strokeWidth: 3.5,
       ),
     ];
@@ -1450,14 +3183,15 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
           _buildMapAndQueueTab(),
           HistoryTab(
             history: _history,
-            onReopenUnfinished: (round) {
-              final pending = round.stops
-                  .where((s) => s.status != StopStatus.delivered)
+            clients: _clients,
+            onReopenUnfinished: (unfinishedStops) {
+              final pending = unfinishedStops
                   .map((s) => s.copyWith(
                         id: 'st_${DateTime.now().microsecondsSinceEpoch}_${s.id}',
                         status: StopStatus.pending,
                       ))
                   .toList();
+              if (pending.isEmpty) return;
               setState(() {
                 _stops.addAll(pending);
                 _tab = 0;
@@ -1476,6 +3210,29 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
               });
               _persist();
               _toast('อัปเดตค่าน้ำมัน/ค่าใช้จ่ายแล้ว');
+            },
+            onUpdateFees: (roundId, clientFees, roundFee) {
+              setState(() {
+                final idx = _history.indexWhere((r) => r.id == roundId);
+                if (idx != -1) {
+                  _history[idx].clientFees = clientFees;
+                  _history[idx].roundFee = roundFee;
+                }
+              });
+              _persist();
+              _toast('อัปเดตค่ารอบเรียบร้อยแล้ว');
+            },
+            onToggleClientSettled: (roundId, clientId, settled) {
+              setState(() {
+                final idx = _history.indexWhere((r) => r.id == roundId);
+                if (idx != -1) {
+                  _history[idx].clientSettled[clientId] = settled;
+                }
+              });
+              _persist();
+              _toast(settled
+                  ? 'บันทึกเคลียร์ยอดคืนร้านแล้ว ✅'
+                  : 'เปลี่ยนกลับเป็นรอโอนคืนร้านแล้ว');
             },
             onDeleteRound: (id) {
               setState(() => _history.removeWhere((r) => r.id == id));
@@ -1498,9 +3255,9 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
             selectedIcon: const Icon(Icons.map),
             label: 'รอบส่ง (${_stops.length})',
           ),
-          NavigationDestination(
-            icon: const Icon(Icons.history_outlined),
-            selectedIcon: const Icon(Icons.history),
+          const NavigationDestination(
+            icon: Icon(Icons.history_outlined),
+            selectedIcon: Icon(Icons.history),
             label: 'ประวัติ/COD',
           ),
           const NavigationDestination(
@@ -1515,11 +3272,19 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
 
   Widget _buildMapAndQueueTab() {
     final cs = Theme.of(context).colorScheme;
+    final scopedStops = _clientScopedStops;
     final nextStop = _nextPendingStop;
+    final activeClient = _activeClient;
+    final pinningClient = _clientById(_effectiveNewStopClientId);
+
+    // Build per-client breakdown pills when viewing All Clients and >1 client has stops
+    final activeClientIdsInStops = _stops.map((s) => s.clientId).toSet();
+    final showPerClientBreakdown =
+        _activeClientId.isEmpty && activeClientIdsInStops.length > 1;
 
     return Stack(
       children: [
-        // 1. Fullscreen OpenStreetMap
+        // 1. Fullscreen OpenStreetMap / Satellite
         FlutterMap(
           mapController: _mapController,
           options: MapOptions(
@@ -1573,10 +3338,15 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                           child: TextField(
                             controller: _searchCtrl,
                             textInputAction: TextInputAction.search,
-                            onChanged: (_) => setState(() {}),
+                            onChanged: (_) => setState(() {
+                              if (_searchCtrl.text.trim().isEmpty) {
+                                _searchHits = [];
+                                _searchNotFoundQuery = '';
+                              }
+                            }),
                             onSubmitted: (_) => _searchPlaces(),
                             decoration: const InputDecoration(
-                              hintText: 'ค้นหาสถานที่ในไทย...',
+                              hintText: 'ค้นหาสถานที่ / ชื่อร้าน / พิกัด / ลูกค้าประจำ...',
                               filled: false,
                               border: InputBorder.none,
                               enabledBorder: InputBorder.none,
@@ -1590,7 +3360,10 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                             icon: const Icon(Icons.close, size: 18),
                             onPressed: () {
                               _searchCtrl.clear();
-                              setState(() => _searchHits = []);
+                              setState(() {
+                                _searchHits = [];
+                                _searchNotFoundQuery = '';
+                              });
                             },
                           ),
                         IconButton(
@@ -1626,31 +3399,124 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                     margin: const EdgeInsets.only(top: 6),
                     elevation: 6,
                     child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxHeight: 220),
+                      constraints: const BoxConstraints(maxHeight: 260),
                       child: ListView.separated(
                         shrinkWrap: true,
-                        itemCount: _searchHits.length,
+                        itemCount: _searchHits.length + 1,
                         separatorBuilder: (_, __) => const Divider(height: 1),
                         itemBuilder: (_, i) {
+                          if (i == _searchHits.length) {
+                            return ListTile(
+                              dense: true,
+                              leading: const Icon(Icons.open_in_new,
+                                  size: 18, color: Colors.blue),
+                              title: const Text(
+                                'ไม่เจอจุดที่ต้องการ? เปิดหาใน Google Maps',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: Colors.blue,
+                                ),
+                              ),
+                              subtitle: const Text(
+                                'เจอแล้วกด "แชร์" → เลือก Delivery Navigator พิกัดเข้าทันที',
+                                style: TextStyle(fontSize: 11),
+                              ),
+                              onTap: () =>
+                                  _openGoogleMapsSearch(_searchCtrl.text),
+                            );
+                          }
                           final h = _searchHits[i];
+                          final distKm = _currentLoc != null
+                              ? RouteOptimizer.haversineKm(
+                                  _currentLoc!, h.point)
+                              : null;
+                          final badgeColor = switch (h.source) {
+                            'ลูกค้าประจำ' => AppTheme.successEmerald,
+                            'Google' => Colors.blue.shade700,
+                            'พิกัด' => Colors.amber.shade900,
+                            _ => AppTheme.primaryPurple,
+                          };
+                          final leadingIcon = switch (h.source) {
+                            'ลูกค้าประจำ' => Icons.contacts_rounded,
+                            'พิกัด' => Icons.my_location,
+                            'Google' => Icons.location_on,
+                            _ => Icons.place_outlined,
+                          };
                           return ListTile(
                             dense: true,
-                            leading: const Icon(Icons.place_outlined),
-                            title: Text(h.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-                            subtitle: Text(h.subtitle, maxLines: 1, overflow: TextOverflow.ellipsis),
+                            leading: Icon(leadingIcon, color: badgeColor),
+                            title: Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    h.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        fontWeight: FontWeight.w700),
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 6, vertical: 1.5),
+                                  decoration: BoxDecoration(
+                                    color: badgeColor.withAlpha(28),
+                                    borderRadius: BorderRadius.circular(99),
+                                  ),
+                                  child: Text(
+                                    h.source,
+                                    style: TextStyle(
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.w800,
+                                      color: badgeColor,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            subtitle: Text(
+                              [
+                                if (distKm != null)
+                                  'ห่าง ${_formatDistanceThai(distKm)}',
+                                if (h.subtitle.isNotEmpty) h.subtitle,
+                              ].join(' • '),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
                             onTap: () async {
                               if (_stops.length >= 200) {
                                 _toast('รอบนี้ครบ 200 จุดแล้ว');
                                 return;
                               }
+                              final mc = h.matchedCustomer;
+                              final targetCid = _activeClientId.isNotEmpty
+                                  ? _activeClientId
+                                  : (mc != null && mc.clientId.isNotEmpty
+                                      ? mc.clientId
+                                      : _effectiveNewStopClientId);
                               final stop = DeliveryStop(
                                 id: 'st_${DateTime.now().microsecondsSinceEpoch}',
+                                clientId: targetCid,
                                 customerName: h.title,
-                                address: '${h.title} ${h.subtitle}'.trim(),
+                                address: mc != null && mc.address.isNotEmpty
+                                    ? mc.address
+                                    : '${h.title} ${h.subtitle}'.trim(),
+                                phone: mc?.phone ?? '',
+                                note: mc?.note ?? '',
+                                timeConstraintType: mc?.timeConstraintType ??
+                                    DeliveryTimeConstraintType.none,
+                                timeWindowStart: mc?.timeWindowStart ?? '',
+                                timeWindowEnd: mc?.timeWindowEnd ?? '',
+                                hasCustomerInfo: mc != null,
                                 lat: h.point.latitude,
                                 lng: h.point.longitude,
                               );
-                              setState(() => _searchHits = []);
+                              setState(() {
+                                _searchHits = [];
+                                _searchNotFoundQuery = '';
+                              });
                               _searchCtrl.clear();
                               if (await _maybeMergeDuplicate(stop,
                                   maxMeters: 35.0)) {
@@ -1664,10 +3530,69 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                               _recomputeFallbackSummary();
                               await _persist();
                               _moveMap(h.point, 15.5);
-                              _showQuickAddedSnack(stop, _stops.length);
+                              _showQuickAddedSnack(
+                                  stop, _clientScopedStops.length);
                             },
                           );
                         },
+                      ),
+                    ),
+                  ),
+
+                if (_searchHits.isEmpty && _searchNotFoundQuery.isNotEmpty)
+                  Card(
+                    margin: const EdgeInsets.only(top: 6),
+                    elevation: 6,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 10),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.search_off_rounded,
+                              color: Colors.orange, size: 22),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  'ไม่พบ "$_searchNotFoundQuery"',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w800,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                                const Text(
+                                  'กดเปิดค้นใน Google Maps แล้วแชร์กลับมาได้เลย',
+                                  style: TextStyle(
+                                      fontSize: 11.5, color: Colors.grey),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          FilledButton.tonalIcon(
+                            style: FilledButton.styleFrom(
+                              minimumSize: const Size(0, 36),
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 10),
+                            ),
+                            onPressed: () =>
+                                _openGoogleMapsSearch(_searchNotFoundQuery),
+                            icon: const Icon(Icons.map_outlined, size: 16),
+                            label: const Text('Google Maps',
+                                style: TextStyle(fontSize: 12)),
+                          ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(Icons.close, size: 16),
+                            onPressed: () =>
+                                setState(() => _searchNotFoundQuery = ''),
+                          ),
+                        ],
                       ),
                     ),
                   ),
@@ -1688,42 +3613,103 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                     ),
                     padding: const EdgeInsets.symmetric(
                         horizontal: 12, vertical: 8),
-                    child: Row(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        const Icon(Icons.touch_app, color: Colors.white),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            _pickTarget == _PickTarget.depot
-                                ? 'แตะแผนที่เพื่อตั้งจุด Depot'
-                                : _pickTarget == _PickTarget.moveStop
-                                    ? 'แตะแผนที่เพื่อย้ายหมุด "${_movingStop?.displayTitle ?? ''}"'
-                                    : _pickTarget == _PickTarget.editDraft
-                                        ? 'แตะแผนที่เพื่อเลือกพิกัดใหม่'
-                                        : 'โหมดปักหมุดต่อเนื่อง (${_stops.length} จุด) — แตะเพิ่มได้เรื่อยๆ',
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.bold,
+                        Row(
+                          children: [
+                            const Icon(Icons.touch_app, color: Colors.white),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                _pickTarget == _PickTarget.depot
+                                    ? 'แตะแผนที่เพื่อตั้งจุด Depot'
+                                    : _pickTarget == _PickTarget.moveStop
+                                        ? 'แตะแผนที่เพื่อย้ายหมุด "${_movingStop?.displayTitle ?? ''}"'
+                                        : _pickTarget == _PickTarget.editDraft
+                                            ? 'แตะแผนที่เพื่อเลือกพิกัดใหม่'
+                                            : 'โหมดปักหมุด (${pinningClient?.name ?? 'ทั่วไป'}: ${_countStopsForClient(_effectiveNewStopClientId)} จุด)',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                            FilledButton(
+                              style: FilledButton.styleFrom(
+                                backgroundColor: Colors.white,
+                                foregroundColor: AppTheme.primaryPurple,
+                                minimumSize: const Size(0, 34),
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 14),
+                              ),
+                              onPressed: () => setState(() {
+                                _pickTarget = _PickTarget.none;
+                                _movingStop = null;
+                              }),
+                              child: Text(
+                                _pickTarget == _PickTarget.newStop
+                                    ? 'เสร็จ'
+                                    : 'ยกเลิก',
+                              ),
+                            ),
+                          ],
+                        ),
+                        if (_pickTarget == _PickTarget.newStop &&
+                            _clients.length > 1) ...[
+                          const SizedBox(height: 6),
+                          SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              children: _clients.map((c) {
+                                final selected =
+                                    _effectiveNewStopClientId == c.id;
+                                return Padding(
+                                  padding: const EdgeInsets.only(right: 6),
+                                  child: ChoiceChip(
+                                    avatar: Icon(
+                                      Icons.circle,
+                                      size: 10,
+                                      color: Color(c.colorValue),
+                                    ),
+                                    label: Text(
+                                      '${c.name} (${_countStopsForClient(c.id)})',
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: selected
+                                            ? FontWeight.w800
+                                            : FontWeight.w600,
+                                        color: selected
+                                            ? AppTheme.primaryPurple
+                                            : Colors.white,
+                                      ),
+                                    ),
+                                    backgroundColor: Colors.white.withAlpha(38),
+                                    selectedColor: Colors.white,
+                                    side: BorderSide(
+                                      color: selected
+                                          ? Colors.white
+                                          : Colors.white54,
+                                    ),
+                                    selected: selected,
+                                    visualDensity: VisualDensity.compact,
+                                    onSelected: (_) {
+                                      setState(() {
+                                        _pinningClientId = c.id;
+                                        if (_activeClientId.isNotEmpty) {
+                                          _activeClientId = c.id;
+                                          _roadPolyline = [];
+                                        }
+                                      });
+                                      _recomputeFallbackSummary();
+                                      _persist();
+                                    },
+                                  ),
+                                );
+                              }).toList(),
                             ),
                           ),
-                        ),
-                        FilledButton(
-                          style: FilledButton.styleFrom(
-                            backgroundColor: Colors.white,
-                            foregroundColor: AppTheme.primaryPurple,
-                            minimumSize: const Size(0, 34),
-                            padding: const EdgeInsets.symmetric(horizontal: 14),
-                          ),
-                          onPressed: () => setState(() {
-                            _pickTarget = _PickTarget.none;
-                            _movingStop = null;
-                          }),
-                          child: Text(
-                            _pickTarget == _PickTarget.newStop
-                                ? 'เสร็จ'
-                                : 'ยกเลิก',
-                          ),
-                        ),
+                        ],
                       ],
                     ),
                   ),
@@ -1756,8 +3742,58 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                     ),
                   ),
 
+                Builder(
+                  builder: (_) {
+                    if (_pickTarget != _PickTarget.none) {
+                      return const SizedBox.shrink();
+                    }
+                    final urgent = _mostUrgentTimedStop(scopedStops);
+                    if (urgent == null) return const SizedBox.shrink();
+                    final (uStop, uStatus) = urgent;
+                    return Card(
+                      margin: const EdgeInsets.only(top: 6),
+                      color: AppTheme.urgentRose,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 6),
+                        child: Row(
+                          children: [
+                            const Icon(Icons.alarm_on,
+                                color: Colors.white, size: 18),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                '${uStop.displayTitle} • ${uStatus.label}',
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            FilledButton(
+                              style: FilledButton.styleFrom(
+                                backgroundColor: Colors.white,
+                                foregroundColor: AppTheme.urgentRose,
+                                minimumSize: const Size(0, 32),
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 10),
+                              ),
+                              onPressed: () => _navigateSingle(uStop),
+                              child: const Text('นำทาง'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+
                 if (_pickTarget == _PickTarget.none &&
-                    _stops.any(_isUnpairedPin))
+                    scopedStops.any(_isUnpairedPin))
                   Card(
                     margin: const EdgeInsets.only(top: 6),
                     color: const Color(0xFFFFFBEB),
@@ -1775,7 +3811,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                           const SizedBox(width: 8),
                           Expanded(
                             child: Text(
-                              'หมุดเปล่าที่ยังไม่ได้ใส่ข้อมูล ${_stops.where(_isUnpairedPin).length} จุด',
+                              'หมุดเปล่าที่ยังไม่ได้ใส่ข้อมูล ${scopedStops.where(_isUnpairedPin).length} จุด',
                               style: TextStyle(
                                 color: Colors.amber.shade900,
                                 fontSize: 12.5,
@@ -1788,7 +3824,8 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                               backgroundColor: AppTheme.codAmber,
                               foregroundColor: Colors.black87,
                               minimumSize: const Size(0, 34),
-                              padding: const EdgeInsets.symmetric(horizontal: 12),
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 12),
                             ),
                             onPressed: _openBatchOrderSheet,
                             child: const Text('วางชุดจับคู่'),
@@ -1894,13 +3931,40 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                 },
                 child: const Icon(Icons.my_location),
               ),
+              const SizedBox(height: 8),
+              FloatingActionButton.small(
+                heroTag: 'toggle_sunlight',
+                tooltip: widget.sunlightMode
+                    ? 'ปิดโหมดสู้แดด (กลับเป็นธีมปกติ)'
+                    : 'เปิดโหมดสู้แดด (สีชัดคอนทราสต์สูง)',
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                backgroundColor:
+                    widget.sunlightMode ? AppTheme.codAmber : cs.surface,
+                foregroundColor:
+                    widget.sunlightMode ? Colors.black : cs.onSurface,
+                onPressed: () {
+                  final next = !widget.sunlightMode;
+                  widget.onSunlightModeChanged?.call(next);
+                  _persist();
+                  _toast(next
+                      ? 'เปิดโหมดสู้แดด (คอนทราสต์สูง) แล้ว ☀️'
+                      : 'ปิดโหมดสู้แดดแล้ว');
+                },
+                child: Icon(
+                  widget.sunlightMode
+                      ? Icons.wb_sunny
+                      : Icons.wb_sunny_outlined,
+                ),
+              ),
             ],
           ),
         ),
 
         // 4. Draggable Bottom Queue Sheet (Modern Grab / LINE MAN Style)
         DraggableScrollableSheet(
-          initialChildSize: 0.46,
+          initialChildSize: 0.48,
           minChildSize: 0.22,
           maxChildSize: 0.88,
           builder: (ctx, scrollCtrl) {
@@ -1921,7 +3985,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
               child: CustomScrollView(
                 controller: scrollCtrl,
                 slivers: [
-                  // Drag handle + Summary + Action Bar + Next Stop Hero
+                  // Drag handle + Client Switcher + Summary + Action Bar + Next Stop Hero
                   SliverToBoxAdapter(
                     child: Padding(
                       padding: const EdgeInsets.fromLTRB(14, 10, 14, 8),
@@ -1938,21 +4002,100 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                               ),
                             ),
                           ),
-                          const SizedBox(height: 12),
+                          const SizedBox(height: 10),
+
+                          // Client / Sender Switcher Strip
+                          SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              children: [
+                                ChoiceChip(
+                                  label: Text(
+                                    'รวมทุกเจ้า (${_stops.length})',
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  selected: _activeClientId.isEmpty,
+                                  visualDensity: VisualDensity.compact,
+                                  onSelected: (_) => _selectActiveClient(''),
+                                ),
+                                ..._clients.map((c) {
+                                  final cnt = _countStopsForClient(c.id);
+                                  final selected = _activeClientId == c.id;
+                                  final cColor = Color(c.colorValue);
+                                  return Padding(
+                                    padding: const EdgeInsets.only(left: 6),
+                                    child: ChoiceChip(
+                                      avatar: Icon(
+                                        Icons.circle,
+                                        size: 11,
+                                        color: cColor,
+                                      ),
+                                      label: Text(
+                                        '${c.name} ($cnt)',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: selected
+                                              ? FontWeight.w800
+                                              : FontWeight.w600,
+                                        ),
+                                      ),
+                                      selected: selected,
+                                      selectedColor: cColor.withAlpha(48),
+                                      side: selected
+                                          ? BorderSide(
+                                              color: cColor, width: 1.4)
+                                          : null,
+                                      visualDensity: VisualDensity.compact,
+                                      onSelected: (_) =>
+                                          _selectActiveClient(c.id),
+                                    ),
+                                  );
+                                }),
+                                Padding(
+                                  padding: const EdgeInsets.only(left: 6),
+                                  child: ActionChip(
+                                    avatar: const Icon(Icons.tune,
+                                        size: 15,
+                                        color: AppTheme.primaryPurple),
+                                    label: const Text(
+                                      'จัดการเจ้า',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                    visualDensity: VisualDensity.compact,
+                                    onPressed: _openClientManager,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 8),
 
                           // Compact Modern Stats Strip
                           Row(
                             children: [
                               _miniStat(
                                 'ส่งแล้ว',
-                                '$_deliveredCount/${_stops.length}',
-                                AppTheme.primaryPurple.withAlpha(24),
+                                '$_deliveredCount/${scopedStops.length}',
+                                activeClient != null
+                                    ? Color(activeClient.colorValue)
+                                        .withAlpha(32)
+                                    : AppTheme.primaryPurple.withAlpha(24),
                                 Icons.check_circle_outline,
-                                AppTheme.primaryPurple,
+                                activeClient != null
+                                    ? Color(activeClient.colorValue)
+                                    : AppTheme.primaryPurple,
                               ),
                               const SizedBox(width: 6),
                               _miniStat(
-                                'เก็บ COD',
+                                activeClient != null
+                                    ? 'COD (${activeClient.name})'
+                                    : 'เก็บ COD',
                                 '฿${_formatMoney(_codCollected)}/${_formatMoney(_codTotal)}',
                                 AppTheme.codAmber.withAlpha(32),
                                 Icons.payments_outlined,
@@ -1968,6 +4111,132 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                               ),
                             ],
                           ),
+
+                          // Live delivery fee & net-to-remit strip for active client
+                          if (activeClient != null &&
+                              activeClient.feeRate > 0) ...[
+                            const SizedBox(height: 8),
+                            Builder(
+                              builder: (_) {
+                                final liveFee =
+                                    activeClient.calculateFee(_deliveredCount);
+                                final netRemit = _codCollected - liveFee;
+                                final cColor = Color(activeClient.colorValue);
+                                return Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 10, vertical: 7),
+                                  decoration: BoxDecoration(
+                                    color: cColor.withAlpha(22),
+                                    borderRadius: BorderRadius.circular(12),
+                                    border:
+                                        Border.all(color: cColor.withAlpha(90)),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Icon(Icons.two_wheeler,
+                                          size: 15, color: cColor),
+                                      const SizedBox(width: 6),
+                                      Expanded(
+                                        child: Text(
+                                          'ค่ารอบ (${activeClient.feeLabel}): ฿${_formatMoney(liveFee)}',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w700,
+                                            color: cColor,
+                                          ),
+                                        ),
+                                      ),
+                                      Text(
+                                        'คืนร้าน ฿${_formatMoney(netRemit)}',
+                                        style: TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w800,
+                                          color: netRemit >= 0
+                                              ? AppTheme.successEmerald
+                                              : AppTheme.urgentRose,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                              },
+                            ),
+                          ],
+
+                          // Per-client COD quick breakdown when viewing All Clients
+                          if (showPerClientBreakdown) ...[
+                            const SizedBox(height: 8),
+                            SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: Row(
+                                children: [
+                                  ..._clients
+                                      .where((c) => activeClientIdsInStops
+                                          .contains(c.id))
+                                      .map((c) {
+                                    final cStops = _stops
+                                        .where((s) => s.clientId == c.id)
+                                        .toList();
+                                    final cDel = cStops
+                                        .where((s) =>
+                                            s.status == StopStatus.delivered)
+                                        .length;
+                                    final cCod = cStops
+                                        .where((s) =>
+                                            s.status == StopStatus.delivered)
+                                        .fold<double>(
+                                            0, (sum, s) => sum + s.codAmount);
+                                    final cFee = c.calculateFee(cDel);
+                                    final cNet = cCod - cFee;
+                                    final cColor = Color(c.colorValue);
+                                    return Padding(
+                                      padding: const EdgeInsets.only(right: 6),
+                                      child: InkWell(
+                                        borderRadius: BorderRadius.circular(10),
+                                        onTap: () => _selectActiveClient(c.id),
+                                        child: Container(
+                                          padding: const EdgeInsets.symmetric(
+                                              horizontal: 9, vertical: 5),
+                                          decoration: BoxDecoration(
+                                            color: cColor.withAlpha(24),
+                                            borderRadius:
+                                                BorderRadius.circular(10),
+                                            border: Border.all(
+                                                color: cColor.withAlpha(110)),
+                                          ),
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Container(
+                                                width: 8,
+                                                height: 8,
+                                                decoration: BoxDecoration(
+                                                  color: cColor,
+                                                  shape: BoxShape.circle,
+                                                ),
+                                              ),
+                                              const SizedBox(width: 5),
+                                              Text(
+                                                cFee > 0
+                                                    ? '${c.name}: $cDel/${cStops.length} • ฿${_formatMoney(cCod)} - ค่ารอบ ฿${_formatMoney(cFee)} = คืน ฿${_formatMoney(cNet)}'
+                                                    : '${c.name}: $cDel/${cStops.length} • ฿${_formatMoney(cCod)}',
+                                                style: TextStyle(
+                                                  fontSize: 11.5,
+                                                  fontWeight: FontWeight.w700,
+                                                  color: cColor,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                  }),
+                                ],
+                              ),
+                            ),
+                          ],
+
                           const SizedBox(height: 10),
 
                           // Quick 4-Action Row
@@ -1981,9 +4250,11 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                                     padding: const EdgeInsets.symmetric(
                                         vertical: 10, horizontal: 6),
                                   ),
-                                  onPressed: _busy ? null : _optimizeRoute,
-                                  icon: const Icon(Icons.auto_awesome, size: 17),
-                                  label: const Text('เรียงถนนจริง',
+                                  onPressed:
+                                      _busy ? null : _showOptimizeRoutePicker,
+                                  icon:
+                                      const Icon(Icons.auto_awesome, size: 17),
+                                  label: const Text('เรียงเส้นทาง',
                                       style: TextStyle(fontSize: 12)),
                                 ),
                               ),
@@ -2025,209 +4296,514 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                             ],
                           ),
 
+                          // Quick Rider Tools Strip (Zone Pool, Web Sync, Load Sequence, Customer Book, Wakelock)
+                          const SizedBox(height: 8),
+                          SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              children: [
+                                if (_hasWebSyncConfig) ...[
+                                  ActionChip(
+                                    avatar: Icon(
+                                      Icons.inbox_rounded,
+                                      size: 15,
+                                      color: _webPoolOrders
+                                              .any((o) => o.inMyZone)
+                                          ? Colors.amber.shade900
+                                          : AppTheme.primaryPurple,
+                                    ),
+                                    backgroundColor: _webPoolOrders
+                                            .any((o) => o.inMyZone)
+                                        ? Colors.amber.shade100
+                                        : null,
+                                    label: Text(
+                                      _webPoolOrders.isNotEmpty
+                                          ? 'คัดงานโซน (${_webPoolOrders.where((o) => o.inMyZone).length})'
+                                          : 'คัดงานโซน',
+                                      style: const TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w800),
+                                    ),
+                                    visualDensity: VisualDensity.compact,
+                                    onPressed: _webSyncing
+                                        ? null
+                                        : _openZonePoolSheet,
+                                  ),
+                                  const SizedBox(width: 6),
+                                ],
+                                ActionChip(
+                                  avatar: _webSyncing
+                                      ? const SizedBox(
+                                          width: 14,
+                                          height: 14,
+                                          child: CircularProgressIndicator(
+                                              strokeWidth: 2),
+                                        )
+                                      : Icon(
+                                          Icons.sync_rounded,
+                                          size: 15,
+                                          color: _hasWebSyncConfig
+                                              ? AppTheme.primaryPurple
+                                              : Colors.grey,
+                                        ),
+                                  label: Text(
+                                    _webSyncing
+                                        ? 'กำลังซิงค์...'
+                                        : (_hasWebSyncConfig
+                                            ? 'ซิงค์เว็บ'
+                                            : 'เชื่อมเว็บสั่งอาหาร'),
+                                    style: const TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w700),
+                                  ),
+                                  visualDensity: VisualDensity.compact,
+                                  onPressed: _webSyncing
+                                      ? null
+                                      : () => _syncFromWeb(silent: false),
+                                ),
+                                const SizedBox(width: 6),
+                                ActionChip(
+                                  avatar: const Icon(Icons.inventory_2_outlined,
+                                      size: 15, color: AppTheme.primaryPurple),
+                                  label: const Text(
+                                    'จัดของขึ้นรถ',
+                                    style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w700),
+                                  ),
+                                  visualDensity: VisualDensity.compact,
+                                  onPressed: _openLoadSequenceSheet,
+                                ),
+                                const SizedBox(width: 6),
+                                ActionChip(
+                                  avatar: const Icon(Icons.contacts_outlined,
+                                      size: 15, color: AppTheme.successEmerald),
+                                  label: Text(
+                                    'ลูกค้าประจำ (${_savedCustomers.length})',
+                                    style: const TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w700),
+                                  ),
+                                  visualDensity: VisualDensity.compact,
+                                  onPressed: _openCustomerBook,
+                                ),
+                                const SizedBox(width: 6),
+                                FilterChip(
+                                  avatar: Icon(
+                                    _keepScreenOn
+                                        ? Icons.screen_lock_portrait
+                                        : Icons.phonelink_lock_outlined,
+                                    size: 15,
+                                    color: _keepScreenOn
+                                        ? AppTheme.successEmerald
+                                        : Colors.grey,
+                                  ),
+                                  label: Text(
+                                    _keepScreenOn
+                                        ? 'จอเปิดค้างอยู่'
+                                        : 'เปิดจอค้าง',
+                                    style: const TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w700),
+                                  ),
+                                  selected: _keepScreenOn,
+                                  selectedColor:
+                                      AppTheme.successEmerald.withAlpha(38),
+                                  visualDensity: VisualDensity.compact,
+                                  onSelected: (v) async {
+                                    await _setKeepScreenOn(v);
+                                    _toast(v
+                                        ? 'เปิดหน้าจอค้างตลอดระหว่างวิ่งงานแล้ว'
+                                        : 'ปิดโหมดหน้าจอค้างแล้ว');
+                                  },
+                                ),
+                              ],
+                            ),
+                          ),
+
                           // Modern Grab/LINE MAN Style Next Stop Hero Card
                           if (nextStop != null) ...[
-                            const SizedBox(height: 12),
-                            Container(
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(20),
-                                border: Border.all(
-                                  color: AppTheme.primaryPurple.withAlpha(65),
-                                  width: 1.2,
-                                ),
-                                color: cs.surface,
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: AppTheme.primaryPurple.withAlpha(28),
-                                    blurRadius: 12,
-                                    offset: const Offset(0, 4),
-                                  ),
-                                ],
-                              ),
-                              clipBehavior: Clip.antiAlias,
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Container(
-                                    decoration: const BoxDecoration(
-                                      gradient: AppTheme.purpleGradient,
+                            const SizedBox(height: 10),
+                            Builder(
+                              builder: (_) {
+                                final distMeKm = _distanceFromMeKm(nextStop);
+                                final nearest = _nearestActiveStop;
+                                final isNearest = nearest?.id == nextStop.id;
+                                return Container(
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(20),
+                                    border: Border.all(
+                                      color:
+                                          AppTheme.primaryPurple.withAlpha(65),
+                                      width: 1.2,
                                     ),
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 12, vertical: 8),
-                                    child: Row(
-                                      children: [
-                                        const Icon(Icons.bolt,
-                                            size: 16, color: Colors.amberAccent),
-                                        const SizedBox(width: 5),
-                                        const Text(
-                                          'จุดส่งถัดไป',
-                                          style: TextStyle(
-                                            fontSize: 12.5,
-                                            fontWeight: FontWeight.w800,
-                                            color: Colors.white,
-                                          ),
+                                    color: cs.surface,
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: AppTheme.primaryPurple
+                                            .withAlpha(28),
+                                        blurRadius: 12,
+                                        offset: const Offset(0, 4),
+                                      ),
+                                    ],
+                                  ),
+                                  clipBehavior: Clip.antiAlias,
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Container(
+                                        decoration: const BoxDecoration(
+                                          gradient: AppTheme.purpleGradient,
                                         ),
-                                        const Spacer(),
-                                        if (nextStop.etaMinutes != null)
-                                          Container(
-                                            padding: const EdgeInsets.symmetric(
-                                                horizontal: 8, vertical: 2),
-                                            decoration: BoxDecoration(
-                                              color: Colors.white.withAlpha(42),
-                                              borderRadius:
-                                                  BorderRadius.circular(99),
-                                            ),
-                                            child: Text(
-                                              '~${nextStop.etaMinutes} นาที',
-                                              style: const TextStyle(
-                                                fontSize: 11.5,
-                                                fontWeight: FontWeight.w700,
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 12, vertical: 8),
+                                        child: Row(
+                                          children: [
+                                            const Icon(Icons.bolt,
+                                                size: 16,
+                                                color: Colors.amberAccent),
+                                            const SizedBox(width: 5),
+                                            const Text(
+                                              'จุดส่งถัดไป',
+                                              style: TextStyle(
+                                                fontSize: 12.5,
+                                                fontWeight: FontWeight.w800,
                                                 color: Colors.white,
                                               ),
                                             ),
-                                          ),
-                                        if (nextStop.codAmount > 0) ...[
-                                          const SizedBox(width: 6),
-                                          Container(
-                                            padding: const EdgeInsets.symmetric(
-                                                horizontal: 8, vertical: 2),
-                                            decoration: BoxDecoration(
-                                              color: AppTheme.codAmber,
-                                              borderRadius:
-                                                  BorderRadius.circular(99),
-                                            ),
-                                            child: Text(
-                                              'COD ฿${_formatMoney(nextStop.codAmount)}',
-                                              style: const TextStyle(
-                                                fontSize: 11.5,
-                                                fontWeight: FontWeight.w900,
-                                                color: Colors.black87,
-                                              ),
-                                            ),
-                                          ),
-                                        ],
-                                      ],
-                                    ),
-                                  ),
-                                  Padding(
-                                    padding: const EdgeInsets.fromLTRB(
-                                        12, 10, 12, 12),
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          nextStop.displayTitle,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                            fontSize: 16.5,
-                                            fontWeight: FontWeight.w900,
-                                          ),
-                                        ),
-                                        if (nextStop.note.isNotEmpty) ...[
-                                          const SizedBox(height: 2),
-                                          Text(
-                                            nextStop.note,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: const TextStyle(
-                                              fontSize: 12.5,
-                                              color: Colors.grey,
-                                            ),
-                                          ),
-                                        ],
-                                        const SizedBox(height: 10),
-                                        Row(
-                                          children: [
-                                            Expanded(
-                                              flex: 3,
-                                              child: FilledButton.icon(
-                                                style: FilledButton.styleFrom(
-                                                  backgroundColor:
-                                                      AppTheme.primaryPurple,
-                                                  foregroundColor: Colors.white,
-                                                ),
-                                                onPressed: () =>
-                                                    _navigateSingle(nextStop),
-                                                icon: const Icon(
-                                                    Icons.navigation,
-                                                    size: 17),
-                                                label: const Text('นำทาง'),
-                                              ),
-                                            ),
-                                            if (nextStop.phone.isNotEmpty) ...[
+                                            if (nextStop
+                                                .clientId.isNotEmpty) ...[
                                               const SizedBox(width: 6),
-                                              FilledButton.tonal(
-                                                style: FilledButton.styleFrom(
-                                                  minimumSize:
-                                                      const Size(46, 46),
-                                                  padding: EdgeInsets.zero,
+                                              Flexible(
+                                                child: _buildClientBadge(
+                                                  nextStop.clientId,
+                                                  compact: true,
+                                                  onDarkBg: true,
                                                 ),
-                                                onPressed: () =>
-                                                    _callPhone(nextStop.phone),
-                                                child: const Icon(Icons.phone,
-                                                    size: 20),
                                               ),
                                             ],
-                                            const SizedBox(width: 6),
-                                            Expanded(
-                                              flex: 3,
-                                              child: FilledButton.icon(
-                                                style: FilledButton.styleFrom(
-                                                  backgroundColor:
-                                                      AppTheme.successEmerald,
-                                                  foregroundColor: Colors.white,
+                                            const Spacer(),
+                                            if (distMeKm != null)
+                                              Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                        horizontal: 7,
+                                                        vertical: 2),
+                                                decoration: BoxDecoration(
+                                                  color: isNearest
+                                                      ? AppTheme.successEmerald
+                                                      : Colors.white
+                                                          .withAlpha(42),
+                                                  borderRadius:
+                                                      BorderRadius.circular(99),
                                                 ),
-                                                onPressed: () =>
-                                                    _markDelivered(nextStop),
-                                                icon: const Icon(
-                                                    Icons.check_circle,
-                                                    size: 17),
-                                                label: const Text('ส่งแล้ว'),
+                                                child: Text(
+                                                  isNearest
+                                                      ? '📍 ใกล้สุด ${_formatDistanceThai(distMeKm)}'
+                                                      : '📍 ${_formatDistanceThai(distMeKm)}',
+                                                  style: const TextStyle(
+                                                    fontSize: 11,
+                                                    fontWeight: FontWeight.w800,
+                                                    color: Colors.white,
+                                                  ),
+                                                ),
+                                              )
+                                            else if (nextStop.etaMinutes !=
+                                                null)
+                                              Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                        horizontal: 8,
+                                                        vertical: 2),
+                                                decoration: BoxDecoration(
+                                                  color: Colors.white
+                                                      .withAlpha(42),
+                                                  borderRadius:
+                                                      BorderRadius.circular(99),
+                                                ),
+                                                child: Text(
+                                                  '~${nextStop.etaMinutes} นาที',
+                                                  style: const TextStyle(
+                                                    fontSize: 11.5,
+                                                    fontWeight: FontWeight.w700,
+                                                    color: Colors.white,
+                                                  ),
+                                                ),
                                               ),
+                                            if (nextStop.codAmount > 0) ...[
+                                              const SizedBox(width: 6),
+                                              Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                        horizontal: 8,
+                                                        vertical: 2),
+                                                decoration: BoxDecoration(
+                                                  color: AppTheme.codAmber,
+                                                  borderRadius:
+                                                      BorderRadius.circular(99),
+                                                ),
+                                                child: Text(
+                                                  'COD ฿${_formatMoney(nextStop.codAmount)}',
+                                                  style: const TextStyle(
+                                                    fontSize: 11.5,
+                                                    fontWeight: FontWeight.w900,
+                                                    color: Colors.black87,
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                          ],
+                                        ),
+                                      ),
+                                      Padding(
+                                        padding: const EdgeInsets.fromLTRB(
+                                            12, 10, 12, 12),
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Row(
+                                              children: [
+                                                Expanded(
+                                                  child: Text(
+                                                    nextStop.displayTitle,
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style: const TextStyle(
+                                                      fontSize: 16.5,
+                                                      fontWeight:
+                                                          FontWeight.w900,
+                                                    ),
+                                                  ),
+                                                ),
+                                                IconButton(
+                                                  tooltip:
+                                                      'อ่านข้อมูลด้วยเสียงไทย',
+                                                  visualDensity:
+                                                      VisualDensity.compact,
+                                                  icon: const Icon(
+                                                    Icons.volume_up_outlined,
+                                                    size: 20,
+                                                    color:
+                                                        AppTheme.primaryPurple,
+                                                  ),
+                                                  onPressed: () => _speakStop(
+                                                    nextStop,
+                                                    distanceMeters: distMeKm !=
+                                                            null
+                                                        ? (distMeKm * 1000)
+                                                            .round()
+                                                        : null,
+                                                  ),
+                                                ),
+                                              ],
                                             ),
-                                            const SizedBox(width: 4),
-                                            IconButton.filledTonal(
-                                              tooltip:
-                                                  'ถ่ายรูปหลักฐาน + ส่งแล้ว',
-                                              onPressed: () => _markDelivered(
-                                                  nextStop,
-                                                  withPhoto: true),
-                                              icon: const Icon(
-                                                  Icons.camera_alt_outlined,
-                                                  size: 20),
+                                            if (nextStop.hasTimeLimit) ...[
+                                              const SizedBox(height: 4),
+                                              _buildTimeLimitBadge(nextStop),
+                                            ],
+                                            if (nextStop.note.isNotEmpty) ...[
+                                              const SizedBox(height: 3),
+                                              Text(
+                                                nextStop.note,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: const TextStyle(
+                                                  fontSize: 12.5,
+                                                  color: Colors.grey,
+                                                ),
+                                              ),
+                                            ],
+                                            const SizedBox(height: 10),
+                                            Row(
+                                              children: [
+                                                Expanded(
+                                                  flex: 3,
+                                                  child: FilledButton.icon(
+                                                    style:
+                                                        FilledButton.styleFrom(
+                                                      backgroundColor: AppTheme
+                                                          .primaryPurple,
+                                                      foregroundColor:
+                                                          Colors.white,
+                                                    ),
+                                                    onPressed: () =>
+                                                        _navigateSingle(
+                                                            nextStop),
+                                                    icon: const Icon(
+                                                        Icons.navigation,
+                                                        size: 17),
+                                                    label: const Text('นำทาง'),
+                                                  ),
+                                                ),
+                                                if (nextStop
+                                                    .phone.isNotEmpty) ...[
+                                                  const SizedBox(width: 6),
+                                                  FilledButton.tonal(
+                                                    style:
+                                                        FilledButton.styleFrom(
+                                                      minimumSize:
+                                                          const Size(46, 46),
+                                                      padding: EdgeInsets.zero,
+                                                    ),
+                                                    onPressed: () => _callPhone(
+                                                        nextStop.phone),
+                                                    child: const Icon(
+                                                        Icons.phone,
+                                                        size: 20),
+                                                  ),
+                                                ],
+                                                const SizedBox(width: 6),
+                                                Expanded(
+                                                  flex: 3,
+                                                  child: FilledButton.icon(
+                                                    style:
+                                                        FilledButton.styleFrom(
+                                                      backgroundColor: AppTheme
+                                                          .successEmerald,
+                                                      foregroundColor:
+                                                          Colors.white,
+                                                    ),
+                                                    onPressed: () =>
+                                                        _markDelivered(
+                                                            nextStop),
+                                                    icon: const Icon(
+                                                        Icons.check_circle,
+                                                        size: 17),
+                                                    label:
+                                                        const Text('ส่งแล้ว'),
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 4),
+                                                IconButton.filledTonal(
+                                                  tooltip:
+                                                      'ถ่ายรูปหลักฐาน + ส่งแล้ว',
+                                                  onPressed: () =>
+                                                      _markDelivered(nextStop,
+                                                          withPhoto: true),
+                                                  icon: const Icon(
+                                                      Icons.camera_alt_outlined,
+                                                      size: 20),
+                                                ),
+                                              ],
+                                            ),
+                                            const SizedBox(height: 6),
+                                            Row(
+                                              children: [
+                                                Expanded(
+                                                  child: OutlinedButton.icon(
+                                                    style: OutlinedButton
+                                                        .styleFrom(
+                                                      foregroundColor:
+                                                          Colors.orange.shade900,
+                                                      side: BorderSide(
+                                                        color: Colors
+                                                            .orange.shade400,
+                                                      ),
+                                                      backgroundColor: Colors
+                                                          .orange
+                                                          .withAlpha(20),
+                                                      visualDensity:
+                                                          VisualDensity.compact,
+                                                      padding: const EdgeInsets
+                                                          .symmetric(
+                                                          vertical: 8,
+                                                          horizontal: 8),
+                                                    ),
+                                                    onPressed: () =>
+                                                        _deferStop(nextStop),
+                                                    icon: const Icon(
+                                                        Icons
+                                                            .pause_circle_outline,
+                                                        size: 16),
+                                                    label: const Text(
+                                                      'เลื่อนส่ง',
+                                                      style: TextStyle(
+                                                          fontSize: 12.5,
+                                                          fontWeight:
+                                                              FontWeight.w800),
+                                                    ),
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 6),
+                                                Expanded(
+                                                  child: OutlinedButton.icon(
+                                                    style: OutlinedButton
+                                                        .styleFrom(
+                                                      foregroundColor:
+                                                          AppTheme.urgentRose,
+                                                      side: BorderSide(
+                                                        color: AppTheme
+                                                            .urgentRose
+                                                            .withAlpha(140),
+                                                      ),
+                                                      backgroundColor: AppTheme
+                                                          .urgentRose
+                                                          .withAlpha(18),
+                                                      visualDensity:
+                                                          VisualDensity.compact,
+                                                      padding: const EdgeInsets
+                                                          .symmetric(
+                                                          vertical: 8,
+                                                          horizontal: 8),
+                                                    ),
+                                                    onPressed: () =>
+                                                        _askFailReason(
+                                                            nextStop),
+                                                    icon: const Icon(
+                                                        Icons.cancel_outlined,
+                                                        size: 16),
+                                                    label: const Text(
+                                                      'ส่งไม่สำเร็จ',
+                                                      style: TextStyle(
+                                                          fontSize: 12.5,
+                                                          fontWeight:
+                                                              FontWeight.w800),
+                                                    ),
+                                                  ),
+                                                ),
+                                              ],
                                             ),
                                           ],
                                         ),
-                                      ],
-                                    ),
+                                      ),
+                                    ],
                                   ),
-                                ],
-                              ),
+                                );
+                              },
                             ),
                           ],
 
                           // Filter Chips
-                          if (_stops.isNotEmpty) ...[
+                          if (scopedStops.isNotEmpty) ...[
                             const SizedBox(height: 8),
                             SingleChildScrollView(
                               scrollDirection: Axis.horizontal,
                               child: Row(
                                 children: [
-                                  _filterChip('all', 'ทั้งหมด (${_stops.length})'),
+                                  _filterChip('all',
+                                      'ทั้งหมด (${scopedStops.length})'),
+                                  if (scopedStops.any((s) => s.hasTimeLimit)) ...[
+                                    const SizedBox(width: 6),
+                                    _filterChip(
+                                      'timed',
+                                      '⏰ จำกัดเวลา (${scopedStops.where((s) => s.hasTimeLimit).length})',
+                                    ),
+                                  ],
                                   const SizedBox(width: 6),
                                   _filterChip(
                                     'pending',
-                                    'รอส่ง (${_stops.where((s) => s.status == StopStatus.pending).length})',
+                                    'รอส่ง (${scopedStops.where((s) => s.status == StopStatus.pending).length})',
                                   ),
                                   const SizedBox(width: 6),
-                                  _filterChip(
-                                      'delivered', 'ส่งแล้ว ($_deliveredCount)'),
+                                  _filterChip('delivered',
+                                      'ส่งแล้ว ($_deliveredCount)'),
                                   const SizedBox(width: 6),
                                   _filterChip(
                                     'issue',
-                                    'พัก/ปัญหา (${_stops.where((s) => s.status == StopStatus.failed || s.status == StopStatus.deferred).length})',
+                                    'พัก/ปัญหา (${scopedStops.where((s) => s.status == StopStatus.failed || s.status == StopStatus.deferred).length})',
                                   ),
                                 ],
                               ),
@@ -2239,7 +4815,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                   ),
 
                   // Empty State or Reorderable Stop List
-                  if (_stops.isEmpty)
+                  if (scopedStops.isEmpty)
                     SliverToBoxAdapter(
                       child: Padding(
                         padding: const EdgeInsets.all(24),
@@ -2248,16 +4824,21 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                             const Icon(Icons.add_location_alt_outlined,
                                 size: 48, color: Colors.grey),
                             const SizedBox(height: 8),
-                            const Text(
-                              'ยังไม่มีจุดส่งในรอบนี้',
-                              style: TextStyle(
+                            Text(
+                              activeClient != null
+                                  ? 'ยังไม่มีจุดส่งของ "${activeClient.name}"'
+                                  : 'ยังไม่มีจุดส่งในรอบนี้',
+                              style: const TextStyle(
                                   fontSize: 16, fontWeight: FontWeight.bold),
                             ),
                             const SizedBox(height: 6),
-                            const Text(
-                              'กดลิงก์/หมุดพิกัดจาก Facebook หรือ Messenger แล้วเลือกเปิดด้วยแอปนี้\nหรือคัดลอกข้อความแล้วกดปุ่ม "วาง FB" ด้านบนครับ',
+                            Text(
+                              activeClient != null
+                                  ? 'จุดที่เพิ่ม วาง FB หรือปักหมุดตอนนี้ จะถูกจัดเข้า "${activeClient.name}" อัตโนมัติครับ'
+                                  : 'กดลิงก์/หมุดพิกัดจาก Facebook หรือ Messenger แล้วเลือกเปิดด้วยแอปนี้\nหรือเลือกเจ้าด้านบนก่อนปักหมุด/วาง FB เพื่อแยกออเดอร์ได้ทันทีครับ',
                               textAlign: TextAlign.center,
-                              style: TextStyle(color: Colors.grey, fontSize: 13),
+                              style: const TextStyle(
+                                  color: Colors.grey, fontSize: 13),
                             ),
                           ],
                         ),
@@ -2265,27 +4846,46 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                     )
                   else if (_filter == 'all')
                     SliverReorderableList(
-                      itemCount: _stops.length,
+                      itemCount: scopedStops.length,
                       onReorder: (oldIdx, newIdx) {
                         setState(() {
                           if (newIdx > oldIdx) newIdx -= 1;
-                          final item = _stops.removeAt(oldIdx);
-                          _stops.insert(newIdx, item);
+                          if (_activeClientId.isEmpty) {
+                            final item = _stops.removeAt(oldIdx);
+                            _stops.insert(newIdx, item);
+                          } else {
+                            final scopedIndices = <int>[];
+                            for (var i = 0; i < _stops.length; i++) {
+                              if (_stops[i].clientId == _activeClientId) {
+                                scopedIndices.add(i);
+                              }
+                            }
+                            final reordered =
+                                scopedIndices.map((i) => _stops[i]).toList();
+                            final item = reordered.removeAt(oldIdx);
+                            reordered.insert(newIdx, item);
+                            for (var i = 0; i < scopedIndices.length; i++) {
+                              _stops[scopedIndices[i]] = reordered[i];
+                            }
+                          }
                           _roadPolyline = [];
                         });
                         _recomputeFallbackSummary();
                         _persist();
                       },
-                      itemBuilder: (ctx, idx) =>
-                          _buildStopTile(_stops[idx], idx, reorderable: true),
+                      itemBuilder: (ctx, idx) => _buildStopTile(
+                        scopedStops[idx],
+                        idx,
+                        reorderable: true,
+                      ),
                     )
                   else
                     SliverList(
                       delegate: SliverChildBuilderDelegate(
                         (ctx, idx) {
                           final stop = visibleStops[idx];
-                          final realIdx = _stops.indexOf(stop);
-                          return _buildStopTile(stop, realIdx,
+                          final scopedIdx = scopedStops.indexOf(stop);
+                          return _buildStopTile(stop, scopedIdx,
                               reorderable: false);
                         },
                         childCount: visibleStops.length,
@@ -2293,7 +4893,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                     ),
 
                   // Finish Round Footer
-                  if (_stops.isNotEmpty)
+                  if (scopedStops.isNotEmpty)
                     SliverToBoxAdapter(
                       child: Padding(
                         padding: const EdgeInsets.fromLTRB(14, 10, 14, 24),
@@ -2303,7 +4903,11 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                           ),
                           onPressed: _finishRound,
                           icon: const Icon(Icons.flag_outlined),
-                          label: const Text('ปิดรอบวิ่ง & บันทึกประวัติยอด COD'),
+                          label: Text(
+                            activeClient != null
+                                ? 'ปิดรอบของ "${activeClient.name}" & บันทึก COD'
+                                : 'ปิดรอบวิ่ง & บันทึกประวัติยอด COD',
+                          ),
                         ),
                       ),
                     ),
@@ -2378,6 +4982,17 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
       StopPriority.last => '🏁 ท้ายสุด ',
       StopPriority.normal => '',
     };
+    final client = _clientById(stop.clientId);
+    final avatarColor = client != null
+        ? Color(client.colorValue)
+        : _statusColor(stop.status);
+    final showClientTag = _activeClientId.isEmpty && _clients.isNotEmpty;
+
+    final isActive =
+        stop.status == StopStatus.pending || stop.status == StopStatus.deferred;
+    final distFromMeKm = isActive ? _distanceFromMeKm(stop) : null;
+    final isNearestStop = isActive && _nearestActiveStop?.id == stop.id;
+
     final payStr = stop.status == StopStatus.delivered && stop.codAmount > 0
         ? (stop.paymentMethod == PaymentMethod.transfer ? ' (โอน)' : ' (สด)')
         : '';
@@ -2385,7 +5000,9 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
       _statusLabel(stop.status),
       if (_isUnpairedPin(stop)) '⚠️ ยังไม่ใส่ข้อมูล',
       if (stop.parcelCount > 1) '${stop.parcelCount} ชิ้น',
-      if (stop.legDistanceKm != null)
+      if (distFromMeKm != null)
+        'ห่าง ${_formatDistanceThai(distFromMeKm)}'
+      else if (stop.legDistanceKm != null)
         '${stop.legDistanceKm!.toStringAsFixed(1)} กม.',
       if (stop.etaMinutes != null && stop.status == StopStatus.pending)
         '~${stop.etaMinutes} น.',
@@ -2393,7 +5010,25 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
       if (stop.phone.isNotEmpty) stop.phone,
     ];
 
+    IconData? statusOverlayIcon;
+    Color? statusOverlayBg;
+    if (stop.status == StopStatus.delivered) {
+      statusOverlayIcon = Icons.check;
+      statusOverlayBg = AppTheme.successEmerald;
+    } else if (stop.status == StopStatus.failed) {
+      statusOverlayIcon = Icons.close;
+      statusOverlayBg = AppTheme.urgentRose;
+    } else if (stop.status == StopStatus.deferred) {
+      statusOverlayIcon = Icons.pause;
+      statusOverlayBg = AppTheme.codAmber;
+    }
+
     final unpaired = _isUnpairedPin(stop);
+    final timeStatus = isActive ? stop.evaluateTimeLimit() : null;
+    final isUrgentTime = timeStatus != null &&
+        (timeStatus.urgency == TimeUrgency.overdue ||
+            timeStatus.urgency == TimeUrgency.urgent);
+
     return Container(
       key: ValueKey(stop.id),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
@@ -2402,54 +5037,132 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(16),
           side: BorderSide(
-            color: unpaired
-                ? AppTheme.codAmber.withAlpha(170)
-                : Colors.black.withAlpha(12),
-            width: unpaired ? 1.4 : 1,
+            color: isUrgentTime
+                ? AppTheme.urgentRose.withAlpha(185)
+                : isNearestStop
+                    ? AppTheme.successEmerald.withAlpha(180)
+                    : unpaired
+                        ? AppTheme.codAmber.withAlpha(170)
+                        : Colors.black.withAlpha(12),
+            width: (isUrgentTime || isNearestStop || unpaired) ? 1.5 : 1,
           ),
         ),
-        child: ListTile(
-          contentPadding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
-          leading: Container(
-            width: 36,
-            height: 36,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: _statusColor(stop.status),
-              borderRadius: BorderRadius.circular(12),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              contentPadding: const EdgeInsets.fromLTRB(12, 6, 6, 4),
+          leading: SizedBox(
+            width: 40,
+            height: 40,
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                Container(
+                  width: 36,
+                  height: 36,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: stop.status == StopStatus.delivered
+                        ? avatarColor.withAlpha(180)
+                        : avatarColor,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    '${index + 1}',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w800,
+                      fontSize: 14,
+                    ),
+                  ),
+                ),
+                if (statusOverlayIcon != null && statusOverlayBg != null)
+                  Positioned(
+                    right: 0,
+                    top: 0,
+                    child: Container(
+                      width: 16,
+                      height: 16,
+                      decoration: BoxDecoration(
+                        color: statusOverlayBg,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: Colors.white, width: 1.5),
+                      ),
+                      child: Icon(
+                        statusOverlayIcon,
+                        size: 10,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+              ],
             ),
-            child: Text(
-              '${index + 1}',
-              style: const TextStyle(
-                color: Colors.white,
-                fontWeight: FontWeight.w800,
-                fontSize: 14,
+          ),
+          title: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '$priorityBadge${stop.displayTitle}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontWeight: FontWeight.w700,
+                    decoration: stop.status == StopStatus.delivered
+                        ? TextDecoration.lineThrough
+                        : null,
+                  ),
+                ),
               ),
-            ),
+              if (isNearestStop) ...[
+                const SizedBox(width: 4),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                  decoration: BoxDecoration(
+                    color: AppTheme.successEmerald.withAlpha(32),
+                    borderRadius: BorderRadius.circular(99),
+                    border:
+                        Border.all(color: AppTheme.successEmerald, width: 1),
+                  ),
+                  child: const Text(
+                    '📍 ใกล้สุด',
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w800,
+                      color: AppTheme.successEmerald,
+                    ),
+                  ),
+                ),
+              ],
+              if (showClientTag) ...[
+                const SizedBox(width: 6),
+                _buildClientBadge(stop.clientId, compact: true),
+              ],
+            ],
           ),
-          title: Text(
-            '$priorityBadge${stop.displayTitle}',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontWeight: FontWeight.w700,
-              decoration: stop.status == StopStatus.delivered
-                  ? TextDecoration.lineThrough
-                  : null,
-            ),
-          ),
-          subtitle: Text(
-            '${subtitleParts.join(' • ')}${stop.note.isNotEmpty ? '\n${stop.note}' : ''}',
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 12),
+          subtitle: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (stop.hasTimeLimit) ...[
+                const SizedBox(height: 3),
+                _buildTimeLimitBadge(stop),
+              ],
+              const SizedBox(height: 2),
+              Text(
+                '${subtitleParts.join(' • ')}${stop.note.isNotEmpty ? '\n${stop.note}' : ''}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12),
+              ),
+            ],
           ),
           onTap: () => _showStopMenu(stop),
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (stop.status == StopStatus.pending ||
-                  stop.status == StopStatus.deferred)
+              if (isActive)
                 IconButton(
                   icon: Icon(
                     stop.lockedOrder ? Icons.lock : Icons.lock_open_outlined,
@@ -2489,11 +5202,93 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
             ],
           ),
         ),
+            if (isActive)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: AppTheme.successEmerald,
+                          side: BorderSide(
+                            color: AppTheme.successEmerald.withAlpha(140),
+                          ),
+                          backgroundColor:
+                              AppTheme.successEmerald.withAlpha(18),
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                              vertical: 5, horizontal: 6),
+                          minimumSize: const Size(0, 32),
+                        ),
+                        onPressed: () => _markDelivered(stop),
+                        icon: const Icon(Icons.check_circle_outline, size: 14),
+                        label: const Text(
+                          'ส่งแล้ว',
+                          style: TextStyle(
+                              fontSize: 11.5, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: Colors.orange.shade900,
+                          side: BorderSide(color: Colors.orange.shade400),
+                          backgroundColor: Colors.orange.withAlpha(20),
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                              vertical: 5, horizontal: 6),
+                          minimumSize: const Size(0, 32),
+                        ),
+                        onPressed: () => _deferStop(stop),
+                        icon:
+                            const Icon(Icons.pause_circle_outline, size: 14),
+                        label: const Text(
+                          'เลื่อนส่ง',
+                          style: TextStyle(
+                              fontSize: 11.5, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: AppTheme.urgentRose,
+                          side: BorderSide(
+                            color: AppTheme.urgentRose.withAlpha(135),
+                          ),
+                          backgroundColor: AppTheme.urgentRose.withAlpha(16),
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                              vertical: 5, horizontal: 6),
+                          minimumSize: const Size(0, 32),
+                        ),
+                        onPressed: () => _askFailReason(stop),
+                        icon: const Icon(Icons.cancel_outlined, size: 14),
+                        label: const Text(
+                          'ไม่สำเร็จ',
+                          style: TextStyle(
+                              fontSize: 11.5, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }
 
   Widget _buildSettingsTab() {
+    final lastSyncLabel = _lastWebSyncAt == null
+        ? null
+        : '${_lastWebSyncAt!.hour.toString().padLeft(2, '0')}:${_lastWebSyncAt!.minute.toString().padLeft(2, '0')}:${_lastWebSyncAt!.second.toString().padLeft(2, '0')}';
+
     return Scaffold(
       appBar: AppBar(
         title: const Text('ตั้งค่า & คู่มือ'),
@@ -2501,6 +5296,445 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
       body: ListView(
         padding: const EdgeInsets.all(14),
         children: [
+          // Two-Way Food Order Website Sync Card
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: AppTheme.primaryPurple.withAlpha(32),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: const Icon(
+                          Icons.cloud_sync_rounded,
+                          color: AppTheme.primaryPurple,
+                          size: 20,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      const Expanded(
+                        child: Text(
+                          'ซิงค์เว็บสั่งอาหาร (2 ทาง)',
+                          style: TextStyle(
+                              fontSize: 15.5, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 9, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: (_hasWebSyncConfig
+                                  ? AppTheme.successEmerald
+                                  : Colors.grey)
+                              .withAlpha(32),
+                          borderRadius: BorderRadius.circular(99),
+                        ),
+                        child: Text(
+                          _hasWebSyncConfig ? 'พร้อมซิงค์' : 'ยังไม่ตั้งค่า',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w800,
+                            color: _hasWebSyncConfig
+                                ? AppTheme.successEmerald
+                                : Colors.grey.shade700,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'ดึงออเดอร์อาหารจากเว็บเข้าคิวส่งอัตโนมัติ (แยกร้านให้ครบ + พิกัด + COD + เวลาจำกัด) และเมื่อกด "ส่งแล้ว" ในแอป สถานะบนเว็บจะอัปเดตให้ลูกค้าเห็นทันที',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _webSyncUrlCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'URL เว็บสั่งอาหาร',
+                      hintText: 'https://...',
+                      prefixIcon: Icon(Icons.language_rounded, size: 18),
+                      isDense: true,
+                    ),
+                    keyboardType: TextInputType.url,
+                    onChanged: (_) {
+                      setState(() {});
+                      _persist();
+                      _configureWebSyncTimer();
+                    },
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _webSyncKeyCtrl,
+                    decoration: InputDecoration(
+                      labelText: 'Rider Sync Key (คัดลอกจากแท็บ ร้าน & ไรเดอร์ บนเว็บ)',
+                      hintText: 'เช่น RDR-XXXX-XXXX...',
+                      prefixIcon: const Icon(Icons.vpn_key_outlined, size: 18),
+                      isDense: true,
+                      suffixIcon: IconButton(
+                        tooltip: 'วางจากคลิปบอร์ด',
+                        icon: const Icon(Icons.content_paste_rounded, size: 18),
+                        onPressed: () async {
+                          final clip = await Clipboard.getData('text/plain');
+                          final pasted = (clip?.text ?? '').trim();
+                          if (pasted.isEmpty) {
+                            _toast('ยังไม่มีข้อความในคลิปบอร์ดครับ');
+                            return;
+                          }
+                          setState(() => _webSyncKeyCtrl.text = pasted);
+                          await _persist();
+                          _configureWebSyncTimer();
+                          _toast('วาง Rider Sync Key เรียบร้อย กดซิงค์ได้เลย!');
+                        },
+                      ),
+                    ),
+                    onChanged: (_) {
+                      setState(() {});
+                      _persist();
+                      _configureWebSyncTimer();
+                    },
+                  ),
+                  const SizedBox(height: 6),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    secondary: const Icon(Icons.autorenew_rounded,
+                        color: AppTheme.primaryPurple),
+                    title: const Text('ดึงออเดอร์อัตโนมัติทุก 20 วินาที',
+                        style: TextStyle(fontWeight: FontWeight.w700)),
+                    subtitle: const Text(
+                        'ออเดอร์ใหม่เด้งเข้าคิวเองพร้อมเสียงแจ้งเตือน'),
+                    value: _webAutoSync,
+                    onChanged: (v) async {
+                      setState(() => _webAutoSync = v);
+                      await _persist();
+                      _configureWebSyncTimer();
+                      if (v && _hasWebSyncConfig) {
+                        _syncFromWeb(silent: true);
+                      }
+                    },
+                  ),
+                  if (lastSyncLabel != null || _webRiderProfile != null) ...[
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if (_webRiderProfile != null)
+                            Text(
+                              '🛵 ไรเดอร์: ${_webRiderProfile!.name}${_webRiderProfile!.zoneNames.isNotEmpty ? ' • โซนประจำ: ${_webRiderProfile!.zoneNames.join(', ')}' : ' • ทุกโซน'}',
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                color: AppTheme.primaryPurple,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          if (lastSyncLabel != null)
+                            Text(
+                              'ซิงค์ล่าสุด: $lastSyncLabel${_webPoolOrders.isNotEmpty ? ' • งานรอคัดในโซน ${_webPoolOrders.where((o) => o.inMyZone).length} รายการ' : ''}',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: AppTheme.successEmerald,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  Row(
+                    children: [
+                      Expanded(
+                        child: FilledButton.icon(
+                          onPressed: _webSyncing
+                              ? null
+                              : () async {
+                                  await _persist();
+                                  await _syncFromWeb(silent: false);
+                                },
+                          icon: _webSyncing
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Colors.white,
+                                  ),
+                                )
+                              : const Icon(Icons.sync_rounded, size: 18),
+                          label: Text(_webSyncing ? 'กำลังซิงค์...' : 'ซิงค์'),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: FilledButton.tonalIcon(
+                          onPressed: _webSyncing ? null : _openZonePoolSheet,
+                          icon: const Icon(Icons.inbox_rounded, size: 18),
+                          label: Text(_webPoolOrders.isNotEmpty
+                              ? 'คัดงานโซน (${_webPoolOrders.where((o) => o.inMyZone).length})'
+                              : 'คัดงานโซน'),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      IconButton.outlined(
+                        tooltip: 'เปิดเว็บสั่งอาหาร',
+                        onPressed: _openFoodOrderWeb,
+                        icon: const Icon(Icons.open_in_new_rounded, size: 18),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+
+          // Outdoor Rider Mode Card (Wakelock + Sunlight Mode + Thai Voice Alert)
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: AppTheme.codAmber.withAlpha(45),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Icon(
+                          Icons.wb_sunny_rounded,
+                          color: Colors.amber.shade900,
+                          size: 20,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      const Expanded(
+                        child: Text(
+                          'โหมดวิ่งงานกลางแจ้ง (Outdoor Mode)',
+                          style: TextStyle(
+                              fontSize: 15.5, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    secondary: const Icon(Icons.screen_lock_portrait,
+                        color: AppTheme.primaryPurple),
+                    title: const Text('เปิดหน้าจอค้างตลอดเวลา (Wakelock)',
+                        style: TextStyle(fontWeight: FontWeight.w700)),
+                    subtitle: const Text(
+                        'กันจอดับขณะติดมือถือกับขาจับแฮนด์มอเตอร์ไซค์'),
+                    value: _keepScreenOn,
+                    onChanged: (v) async {
+                      await _setKeepScreenOn(v);
+                      _toast(v
+                          ? 'เปิดหน้าจอค้างตลอดเวลาแล้ว'
+                          : 'ปิดโหมดเปิดหน้าจอค้างแล้ว');
+                    },
+                  ),
+                  const Divider(height: 1),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    secondary: Icon(Icons.contrast,
+                        color: Colors.amber.shade900),
+                    title: const Text('โหมดสู้แดด (คอนทราสต์สูง)',
+                        style: TextStyle(fontWeight: FontWeight.w700)),
+                    subtitle: const Text(
+                        'พื้นขาวตัวหนังสือดำเข้ม ขอบชัด อ่านง่ายกลางแดดจัด'),
+                    value: widget.sunlightMode,
+                    onChanged: (v) {
+                      widget.onSunlightModeChanged?.call(v);
+                      _persist();
+                    },
+                  ),
+                  const Divider(height: 1),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    secondary: const Icon(Icons.record_voice_over_outlined,
+                        color: AppTheme.successEmerald),
+                    title: const Text('เสียงพูดไทยเตือนใกล้ถึงจุดส่ง (<100 ม.)',
+                        style: TextStyle(fontWeight: FontWeight.w700)),
+                    subtitle: const Text(
+                        'อ่านชื่อลูกค้า ยอด COD และเวลาจำกัดอัตโนมัติ ไม่ต้องก้มจ้องจอ'),
+                    value: _voiceAlertEnabled,
+                    onChanged: (v) {
+                      setState(() => _voiceAlertEnabled = v);
+                      _persist();
+                      if (v) {
+                        IntentBridge.speakThai(
+                            'เปิดเสียงแจ้งเตือนภาษาไทยเรียบร้อยแล้วครับ');
+                      }
+                    },
+                  ),
+                  const SizedBox(height: 4),
+                  OutlinedButton.icon(
+                    onPressed: () {
+                      final sample = _nextPendingStop;
+                      if (sample != null) {
+                        _speakStop(sample, distanceMeters: 80);
+                      } else {
+                        IntentBridge.speakThai(
+                          'ทดสอบเสียงแจ้งเตือน ใกล้ถึงจุดส่ง อีก 80 เมตร คุณสมชาย เก็บเงินปลายทาง 250 บาท ส่งก่อนเที่ยงครับ',
+                        );
+                      }
+                    },
+                    icon: const Icon(Icons.volume_up_outlined, size: 18),
+                    label: const Text('ทดสอบเสียงพูดไทย'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+
+          // Regular Customer Address Book Card
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: AppTheme.successEmerald.withAlpha(32),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: const Icon(
+                          Icons.contacts_rounded,
+                          color: AppTheme.successEmerald,
+                          size: 20,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      const Expanded(
+                        child: Text(
+                          'สมุดลูกค้าประจำ (Auto-Match พิกัด)',
+                          style: TextStyle(
+                              fontSize: 15.5, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 9, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: AppTheme.successEmerald.withAlpha(32),
+                          borderRadius: BorderRadius.circular(99),
+                        ),
+                        child: Text(
+                          '${_savedCustomers.length} ราย',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: AppTheme.successEmerald,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'จดจำเบอร์โทร พิกัด หมายเหตุ และเวลาจำกัดจากจุดที่ส่งสำเร็จ รอบหน้ามีออเดอร์เบอร์เดิมเข้ามาจะดึงพิกัดให้อัตโนมัติ',
+                    style: TextStyle(fontSize: 12.5, color: Colors.grey),
+                  ),
+                  const SizedBox(height: 10),
+                  FilledButton.tonalIcon(
+                    onPressed: _openCustomerBook,
+                    icon: const Icon(Icons.manage_search, size: 18),
+                    label: const Text('เปิดดู / ค้นหาสมุดลูกค้าประจำ'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+
+          // Client / Sender Management Card
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: AppTheme.softPurple,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: const Icon(
+                          Icons.storefront_rounded,
+                          color: AppTheme.primaryPurple,
+                          size: 20,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      const Expanded(
+                        child: Text(
+                          'ลูกค้า / เจ้าที่ใช้บริการส่งของ',
+                          style: TextStyle(
+                              fontSize: 15.5, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 9, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: AppTheme.softPurple,
+                          borderRadius: BorderRadius.circular(99),
+                        ),
+                        child: Text(
+                          '${_clients.length} เจ้า',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: AppTheme.primaryPurple,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'ตั้งชื่อ สี และค่ารอบประจำแต่ละเจ้า (บาท/จุด หรือ เหมา/รอบ) เพื่อแยกหมุด วางชุดออเดอร์ และหักค่ารอบออกจากยอด COD แยกกันได้ง่าย',
+                    style: TextStyle(fontSize: 12.5, color: Colors.grey),
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: _clients
+                        .map((c) => _buildClientBadge(c.id, showFeeRate: true))
+                        .toList(),
+                  ),
+                  const SizedBox(height: 10),
+                  FilledButton.tonalIcon(
+                    onPressed: _openClientManager,
+                    icon: const Icon(Icons.edit_note, size: 18),
+                    label: const Text('จัดการ / เพิ่ม / ตั้งค่ารอบแต่ละเจ้า'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
           Card(
             child: Column(
               children: [
@@ -2520,8 +5754,9 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                   ),
                   title: const Text('ยานพาหนะสำหรับ Google Maps',
                       style: TextStyle(fontWeight: FontWeight.w700)),
-                  subtitle: Text(
-                      _vehicle == 'car' ? 'รถยนต์ (Driving)' : 'มอเตอร์ไซค์ (Two-wheeler)'),
+                  subtitle: Text(_vehicle == 'car'
+                      ? 'รถยนต์ (Driving)'
+                      : 'มอเตอร์ไซค์ (Two-wheeler)'),
                   trailing: SegmentedButton<String>(
                     segments: const [
                       ButtonSegment(value: 'motorcycle', label: Text('มอไซค์')),
@@ -2551,8 +5786,10 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                       style: TextStyle(fontWeight: FontWeight.w700)),
                   trailing: SegmentedButton<ThemeMode>(
                     segments: const [
-                      ButtonSegment(value: ThemeMode.system, label: Text('ออโต้')),
-                      ButtonSegment(value: ThemeMode.light, label: Text('สว่าง')),
+                      ButtonSegment(
+                          value: ThemeMode.system, label: Text('ออโต้')),
+                      ButtonSegment(
+                          value: ThemeMode.light, label: Text('สว่าง')),
                       ButtonSegment(value: ThemeMode.dark, label: Text('มืด')),
                     ],
                     selected: {widget.themeMode},
@@ -2667,19 +5904,21 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                             color: AppTheme.primaryPurple, size: 20),
                       ),
                       const SizedBox(width: 10),
-                      const Text(
-                        'วิธีรับพิกัดจาก Facebook / Messenger',
-                        style: TextStyle(
-                            fontSize: 15.5, fontWeight: FontWeight.w800),
+                      const Expanded(
+                        child: Text(
+                          'วิธีรับพิกัดและแยกลูกค้า (หลายเจ้า)',
+                          style: TextStyle(
+                              fontSize: 15.5, fontWeight: FontWeight.w800),
+                        ),
                       ),
                     ],
                   ),
                   const SizedBox(height: 8),
                   const Text(
-                    '1. กดที่หมุดพิกัดหรือลิงก์แผนที่ (maps.app.goo.gl) ในแชท แล้วเลือกเปิดด้วย "Delivery Navigator"\n'
-                    '2. หรือกดค้างที่ข้อความลูกค้าที่มีลิงก์+เบอร์โทร+ยอด COD แล้วกด แชร์ → Delivery Navigator\n'
-                    '3. หรือคัดลอกข้อความแล้วกลับมาแตะปุ่ม "วาง FB" ด้านบนแผนที่\n'
-                    '4. กด "เรียงถนนจริง" เพื่อจัดลำดับตามถนนจริงด้วย OSRM (ฟรี) แล้วกดนำทางทีละจุดหรือส่ง 10 จุดเข้า Google Maps',
+                    '1. แตะปุ่ม "จัดการเจ้า" เพื่อตั้งชื่อและสีประจำลูกค้าแต่ละเจ้า (เช่น ปี่เก๋ สีฟ้า, ปี่ส้ม สีส้ม)\n'
+                    '2. เลือกแท็บชื่อเจ้าก่อนปักหมุด/วาง FB/วางชุด ระบบจะแยกเลขข้อ 1, 2, 3 ของแต่ละเจ้าไม่ให้ชนกัน\n'
+                    '3. เลือก "รวมทุกเจ้า" เมื่อต้องการเรียงเส้นทางวิ่งรวมกันในรอบเดียว หมุดบนแผนที่จะแยกสีชัดเจน\n'
+                    '4. ตอนปิดรอบหรือดูประวัติ สามารถดูยอดสด/โอน/COD แยกเจ้า และกด "แชร์แยกเจ้า" ส่งสรุปให้แต่ละร้านได้ทันที',
                     style: TextStyle(height: 1.55),
                   ),
                 ],
@@ -2698,7 +5937,7 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                 builder: (ctx) => AlertDialog(
                   title: const Text('ล้างจุดส่งรอบปัจจุบันทั้งหมด?'),
                   content: const Text(
-                      'จุดส่งที่ยังไม่ได้ปิดรอบจะถูกลบ (ประวัติเดิมยังคงอยู่)'),
+                      'จุดส่งทุกเจ้าที่ยังไม่ได้ปิดรอบจะถูกลบ (ประวัติเดิมยังคงอยู่)'),
                   actions: [
                     TextButton(
                       onPressed: () => Navigator.pop(ctx, false),

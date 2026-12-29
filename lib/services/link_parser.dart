@@ -1,7 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
+import '../models/delivery_models.dart';
 
 class ParsedPinResult {
   ParsedPinResult({
@@ -12,6 +14,9 @@ class ParsedPinResult {
     this.codAmount = 0,
     this.note = '',
     this.sourceUrl = '',
+    this.timeConstraintType = DeliveryTimeConstraintType.none,
+    this.timeWindowStart = '',
+    this.timeWindowEnd = '',
   });
 
   final LatLng? point;
@@ -21,6 +26,19 @@ class ParsedPinResult {
   final double codAmount;
   final String note;
   final String sourceUrl;
+  final DeliveryTimeConstraintType timeConstraintType;
+  final String timeWindowStart;
+  final String timeWindowEnd;
+
+  bool get hasTimeLimit => timeConstraintType != DeliveryTimeConstraintType.none;
+
+  String get timeLimitLabel => DeliveryStop(
+        id: '',
+        address: '',
+        timeConstraintType: timeConstraintType,
+        timeWindowStart: timeWindowStart,
+        timeWindowEnd: timeWindowEnd,
+      ).timeLimitLabel;
 }
 
 class PlaceSearchHit {
@@ -28,11 +46,15 @@ class PlaceSearchHit {
     required this.title,
     required this.subtitle,
     required this.point,
+    this.source = 'OSM',
+    this.matchedCustomer,
   });
 
   final String title;
   final String subtitle;
   final LatLng point;
+  final String source;
+  final SavedCustomer? matchedCustomer;
 }
 
 class ParsedBatchOrder {
@@ -43,6 +65,9 @@ class ParsedBatchOrder {
     this.note = '',
     this.phone = '',
     this.codAmount = 0,
+    this.timeConstraintType = DeliveryTimeConstraintType.none,
+    this.timeWindowStart = '',
+    this.timeWindowEnd = '',
   });
 
   final int? orderNumber;
@@ -51,6 +76,19 @@ class ParsedBatchOrder {
   final String note;
   final String phone;
   final double codAmount;
+  final DeliveryTimeConstraintType timeConstraintType;
+  final String timeWindowStart;
+  final String timeWindowEnd;
+
+  bool get hasTimeLimit => timeConstraintType != DeliveryTimeConstraintType.none;
+
+  String get timeLimitLabel => DeliveryStop(
+        id: '',
+        address: '',
+        timeConstraintType: timeConstraintType,
+        timeWindowStart: timeWindowStart,
+        timeWindowEnd: timeWindowEnd,
+      ).timeLimitLabel;
 }
 
 /// Parses location links & chat messages from Facebook, Messenger, Google Maps,
@@ -197,6 +235,117 @@ class LinkParser {
     return 0;
   }
 
+  static String _fmtHhMm(int hour, int minute) {
+    final h = hour.clamp(0, 23).toString().padLeft(2, '0');
+    final m = minute.clamp(0, 59).toString().padLeft(2, '0');
+    return '$h:$m';
+  }
+
+  /// Extracts delivery time restrictions from Thai chat messages, e.g.:
+  /// - "11.00-12.00", "ช่วง 13:00 ถึง 15:30" -> window
+  /// - "ลคขอก่อน16.00", "ไม่เกิน 17:30 น.", "ก่อนเที่ยง", "ก่อนบ่าย 4" -> before
+  /// - "หลัง 17.00", "ตั้งแต่ 18:00", "หลังเที่ยง" -> after
+  static (DeliveryTimeConstraintType, String, String) extractTimeConstraint(
+      String text) {
+    final norm = normalizeThaiDigits(text)
+        .replaceAll(_urlRegex, ' ')
+        .replaceAll(_geoRegex, ' ')
+        .replaceAll(_rawCoordRegex, ' ');
+
+    // 1. Explicit time range / window: "11.00-12.00" or "13:00 ถึง 15:30"
+    final windowRe = RegExp(
+      r'(?:ช่วง|เวลา|รับ|ส่ง)?\s*(?<!\d)([01]?\d|2[0-3])[:.]([0-5]\d)(?:\s*น\.?)?\s*(?:-|–|~|ถึง)\s*([01]?\d|2[0-3])[:.]([0-5]\d)(?:\s*น\.?)?(?!\d)',
+    );
+    final wm = windowRe.firstMatch(norm);
+    if (wm != null) {
+      final sh = int.parse(wm.group(1)!);
+      final sm = int.parse(wm.group(2)!);
+      final eh = int.parse(wm.group(3)!);
+      final em = int.parse(wm.group(4)!);
+      return (
+        DeliveryTimeConstraintType.window,
+        _fmtHhMm(sh, sm),
+        _fmtHhMm(eh, em),
+      );
+    }
+
+    // 2. Before deadline: "ก่อน 16.00", "ลคขอก่อน16:00", "ไม่เกิน 17.30", "ภายใน 14.00"
+    final beforeRe = RegExp(
+      r'(?:ก่อนเวลา|ก่อน|ไม่เกิน|ห้ามเกิน|ภายใน)\s*([01]?\d|2[0-3])[:.]([0-5]\d)(?:\s*น\.?)?(?!\d)',
+    );
+    final bm = beforeRe.firstMatch(norm);
+    if (bm != null) {
+      return (
+        DeliveryTimeConstraintType.before,
+        '',
+        _fmtHhMm(int.parse(bm.group(1)!), int.parse(bm.group(2)!)),
+      );
+    }
+
+    // Before Thai colloquial: "ก่อนเที่ยง", "ก่อนบ่าย 4", "ก่อน 5 โมงเย็น", "ก่อน 2 ทุ่ม"
+    if (RegExp(r'(?:ก่อน|ไม่เกิน)\s*เที่ยง').hasMatch(norm)) {
+      return (DeliveryTimeConstraintType.before, '', '12:00');
+    }
+    final beforePm = RegExp(
+      r'(?:ก่อน|ไม่เกิน)\s*บ่าย\s*([1-5])(?:\s*โมง)?(\s*ครึ่ง)?',
+    ).firstMatch(norm);
+    if (beforePm != null) {
+      final h = 12 + int.parse(beforePm.group(1)!);
+      final m = beforePm.group(2) != null ? 30 : 0;
+      return (DeliveryTimeConstraintType.before, '', _fmtHhMm(h, m));
+    }
+    final beforeEvening = RegExp(
+      r'(?:ก่อน|ไม่เกิน)\s*([1-6])\s*โมงเย็น(\s*ครึ่ง)?',
+    ).firstMatch(norm);
+    if (beforeEvening != null) {
+      final h = 12 + int.parse(beforeEvening.group(1)!);
+      final m = beforeEvening.group(2) != null ? 30 : 0;
+      return (DeliveryTimeConstraintType.before, '', _fmtHhMm(h, m));
+    }
+    final beforeNight = RegExp(
+      r'(?:ก่อน|ไม่เกิน)\s*([1-5])\s*ทุ่ม(\s*ครึ่ง)?',
+    ).firstMatch(norm);
+    if (beforeNight != null) {
+      final h = 18 + int.parse(beforeNight.group(1)!);
+      final m = beforeNight.group(2) != null ? 30 : 0;
+      return (DeliveryTimeConstraintType.before, '', _fmtHhMm(h, m));
+    }
+
+    // 3. After time: "หลัง 17.00", "ตั้งแต่ 18:00 น."
+    final afterRe = RegExp(
+      r'(?:หลังเวลา|หลัง|ตั้งแต่|เริ่มรับ|รับหลัง|ส่งหลัง)\s*([01]?\d|2[0-3])[:.]([0-5]\d)(?:\s*น\.?)?(?!\d)',
+    );
+    final am = afterRe.firstMatch(norm);
+    if (am != null) {
+      return (
+        DeliveryTimeConstraintType.after,
+        _fmtHhMm(int.parse(am.group(1)!), int.parse(am.group(2)!)),
+        '',
+      );
+    }
+    if (RegExp(r'(?:หลัง|ตั้งแต่)\s*เที่ยง').hasMatch(norm)) {
+      return (DeliveryTimeConstraintType.after, '12:00', '');
+    }
+    final afterPm = RegExp(
+      r'(?:หลัง|ตั้งแต่)\s*บ่าย\s*([1-5])(?:\s*โมง)?(\s*ครึ่ง)?',
+    ).firstMatch(norm);
+    if (afterPm != null) {
+      final h = 12 + int.parse(afterPm.group(1)!);
+      final m = afterPm.group(2) != null ? 30 : 0;
+      return (DeliveryTimeConstraintType.after, _fmtHhMm(h, m), '');
+    }
+    final afterEvening = RegExp(
+      r'(?:หลัง|ตั้งแต่)\s*([1-6])\s*โมงเย็น(\s*ครึ่ง)?',
+    ).firstMatch(norm);
+    if (afterEvening != null) {
+      final h = 12 + int.parse(afterEvening.group(1)!);
+      final m = afterEvening.group(2) != null ? 30 : 0;
+      return (DeliveryTimeConstraintType.after, _fmtHhMm(h, m), '');
+    }
+
+    return (DeliveryTimeConstraintType.none, '', '');
+  }
+
   static String unwrapFacebookRedirect(String url) {
     try {
       final uri = Uri.parse(url);
@@ -274,6 +423,7 @@ class LinkParser {
     final text = rawInput.trim();
     final phone = extractPhone(text);
     final cod = extractCod(text);
+    final (timeType, timeStart, timeEnd) = extractTimeConstraint(text);
     LatLng? point;
     var placeName = '';
     var sourceUrl = '';
@@ -320,6 +470,9 @@ class LinkParser {
       codAmount: cod,
       note: '',
       sourceUrl: sourceUrl,
+      timeConstraintType: timeType,
+      timeWindowStart: timeStart,
+      timeWindowEnd: timeEnd,
     );
   }
 
@@ -434,6 +587,9 @@ class LinkParser {
       codAmount: base.codAmount,
       note: '',
       sourceUrl: sourceUrl,
+      timeConstraintType: base.timeConstraintType,
+      timeWindowStart: base.timeWindowStart,
+      timeWindowEnd: base.timeWindowEnd,
     );
   }
 
@@ -523,23 +679,303 @@ class LinkParser {
     return cleaned.isNotEmpty && !_looksLikeCoords(cleaned) ? cleaned : '';
   }
 
-  /// Free OpenStreetMap Nominatim place search (Thailand prioritized).
-  static Future<List<PlaceSearchHit>> searchPlaces(String query,
-      {int limit = 6}) async {
+  /// Expands common Thai address/place abbreviations so Nominatim, Photon, and Geocoder
+  /// recognize everyday rider shorthand (e.g. รพ. -> โรงพยาบาล, รร. -> โรงเรียน, ซ. -> ซอย).
+  static String normalizeThaiPlaceQuery(String raw) {
+    var q = normalizeThaiDigits(raw.trim());
+    if (q.isEmpty) return '';
+
+    final replacements = <(RegExp, String)>[
+      (RegExp(r'รพ\.?\s*สต\.?'), 'โรงพยาบาลส่งเสริมสุขภาพตำบล '),
+      (RegExp(r'รพ\.'), 'โรงพยาบาล '),
+      (RegExp(r'รร\.'), 'โรงเรียน '),
+      (RegExp(r'มบ\.'), 'หมู่บ้าน '),
+      (RegExp(r'สน\.'), 'สถานีตำรวจนครบาล '),
+      (RegExp(r'สภ\.'), 'สถานีตำรวจภูธร '),
+      (RegExp(r'บขส\.?'), 'สถานีขนส่งผู้โดยสาร '),
+      (RegExp(r'ม\.\s*(?=[ก-ฮเ-ไ])'), 'มหาวิทยาลัย '),
+      (RegExp(r'ม\.\s*(?=\d)'), 'หมู่ '),
+      (RegExp(r'ซ\.'), 'ซอย '),
+      (RegExp(r'ถ\.'), 'ถนน '),
+      (RegExp(r'ต\.'), 'ตำบล '),
+      (RegExp(r'อ\.'), 'อำเภอ '),
+      (RegExp(r'จ\.'), 'จังหวัด '),
+    ];
+    for (final (re, rep) in replacements) {
+      q = q.replaceAll(re, rep);
+    }
+    return q.replaceAll(RegExp(r'\s+'), ' ').trim();
+  }
+
+  /// Generates ordered fallback queries when an exact long Thai phrase finds 0 matches.
+  static List<String> buildFallbackSearchQueries(String raw) {
+    final original = normalizeThaiDigits(raw.trim());
+    if (original.isEmpty) return [];
+
+    final expanded = normalizeThaiPlaceQuery(original);
+    final candidates = <String>[];
+    void addUnique(String s) {
+      final clean = s.replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (clean.length >= 2 && !candidates.contains(clean)) {
+        candidates.add(clean);
+      }
+    }
+
+    addUnique(expanded);
+    addUnique(original);
+
+    // Strip house numbers, phone numbers, and conversational prefixes ("ส่งที่", "ร้าน", "หน้า", "ข้าง")
+    final stripped = expanded
+        .replaceAll(_phoneRegex, ' ')
+        .replaceAll(RegExp(r'\b\d+/\d+\b'), ' ')
+        .replaceAll(
+          RegExp(r'(?:^|\s)(?:ส่งที่|ส่ง|บ้านเลขที่|เลขที่|หน้า|ข้าง|ตรงข้าม|ใกล้|แถว|บริเวณ)\s*'),
+          ' ',
+        )
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    addUnique(stripped);
+
+    // If multi-word phrase, also try the last 2-3 tokens (often landmark + district/province)
+    // and first 2 tokens (often core place name)
+    final tokens = stripped.split(' ').where((t) => t.isNotEmpty).toList();
+    if (tokens.length >= 3) {
+      addUnique(tokens.take(2).join(' '));
+      addUnique(tokens.skip(tokens.length - 2).join(' '));
+    }
+
+    return candidates;
+  }
+
+  static double _approxMeters(LatLng a, LatLng b) {
+    const r = 6371000.0;
+    final dLat = (b.latitude - a.latitude) * math.pi / 180.0;
+    final dLng = (b.longitude - a.longitude) * math.pi / 180.0;
+    final h = math.sin(dLat / 2) * math.sin(dLat / 2) +
+        math.cos(a.latitude * math.pi / 180.0) *
+            math.cos(b.latitude * math.pi / 180.0) *
+            math.sin(dLng / 2) *
+            math.sin(dLng / 2);
+    return r * 2 * math.atan2(math.sqrt(h), math.sqrt(1 - h));
+  }
+
+  /// Multi-source Thai place search (100% free):
+  /// 1. Direct coordinates / Google Maps / geo: links
+  /// 2. Local SavedCustomer address book
+  /// 3. Parallel Android Device Geocoder (Google Play Services) + Photon (fuzzy + bias) + OSM Nominatim (viewbox bias)
+  /// 4. Automatic retry with expanded Thai abbreviations & shortened landmark queries
+  static Future<List<PlaceSearchHit>> searchPlaces(
+    String query, {
+    int limit = 8,
+    LatLng? biasPoint,
+    List<SavedCustomer> savedCustomers = const [],
+    Future<List<PlaceSearchHit>> Function(String q)? deviceGeocoder,
+  }) async {
     final q = query.trim();
     if (q.isEmpty) return [];
+
+    // 0. If the user pasted raw coordinates, geo: URI, or a map link directly into search
+    if (_rawCoordRegex.hasMatch(q) ||
+        _urlRegex.hasMatch(q) ||
+        _geoRegex.hasMatch(q)) {
+      final parsed = await parseAsync(q);
+      if (parsed.point != null) {
+        return [
+          PlaceSearchHit(
+            title: parsed.name.isNotEmpty
+                ? parsed.name
+                : 'พิกัด ${parsed.point!.latitude.toStringAsFixed(5)}, ${parsed.point!.longitude.toStringAsFixed(5)}',
+            subtitle: parsed.address.isNotEmpty
+                ? parsed.address
+                : 'แกะพิกัดจากข้อความ/ลิงก์โดยตรง',
+            point: parsed.point!,
+            source: 'พิกัด',
+          ),
+        ];
+      }
+    }
+
+    // 1. Instant local match from SavedCustomer address book
+    final localHits = <PlaceSearchHit>[];
+    final lowerQ = q.toLowerCase();
+    final digitsQ = q.replaceAll(RegExp(r'\D'), '');
+    for (final c in savedCustomers) {
+      final hitText = c.name.toLowerCase().contains(lowerQ) ||
+          c.address.toLowerCase().contains(lowerQ) ||
+          c.note.toLowerCase().contains(lowerQ);
+      final hitPhone = digitsQ.length >= 4 && c.phone.contains(digitsQ);
+      if (hitText || hitPhone) {
+        localHits.add(
+          PlaceSearchHit(
+            title: c.name,
+            subtitle: [
+              if (c.phone.isNotEmpty) '📞 ${c.phone}',
+              if (c.address.isNotEmpty && c.address != c.name) c.address,
+              if (c.note.isNotEmpty) c.note,
+            ].join(' • '),
+            point: c.point,
+            source: 'ลูกค้าประจำ',
+            matchedCustomer: c,
+          ),
+        );
+      }
+    }
+
+    // 2. Parallel multi-source online search with Thai abbreviation expansion & fallback
+    final candidates = buildFallbackSearchQueries(q);
+    final onlineHits = <PlaceSearchHit>[];
+
+    Future<List<PlaceSearchHit>> queryAllOnline(String term) async {
+      final futures = <Future<List<PlaceSearchHit>>>[
+        if (deviceGeocoder != null)
+          deviceGeocoder(term).catchError((_) => <PlaceSearchHit>[]),
+        _searchPhoton(term, limit: limit, biasPoint: biasPoint),
+        _searchNominatim(term, limit: limit, biasPoint: biasPoint),
+      ];
+      final results = await Future.wait(futures);
+      return results.expand((list) => list).toList();
+    }
+
+    if (candidates.isNotEmpty) {
+      onlineHits.addAll(await queryAllOnline(candidates.first));
+      // If first expanded query returned nothing, try up to 2 fallback queries
+      if (onlineHits.isEmpty && candidates.length > 1) {
+        for (final alt in candidates.skip(1).take(2)) {
+          final retry = await queryAllOnline(alt);
+          if (retry.isNotEmpty) {
+            onlineHits.addAll(retry);
+            break;
+          }
+        }
+      }
+    }
+
+    // 3. Deduplicate online hits within 70m (keeping Google > Photon > OSM priority)
+    int sourceRank(String src) => switch (src) {
+          'ลูกค้าประจำ' => 0,
+          'พิกัด' => 1,
+          'Google' => 2,
+          'Photon' => 3,
+          _ => 4,
+        };
+
+    onlineHits.sort((a, b) {
+      if (biasPoint != null) {
+        final da = _approxMeters(biasPoint, a.point);
+        final db = _approxMeters(biasPoint, b.point);
+        // Prefer nearby results (< 40 km) over far-away provinces, then source quality
+        final aNear = da < 40000;
+        final bNear = db < 40000;
+        if (aNear != bNear) return aNear ? -1 : 1;
+        final distDiff = da.compareTo(db);
+        if ((da - db).abs() > 1500) return distDiff;
+      }
+      return sourceRank(a.source).compareTo(sourceRank(b.source));
+    });
+
+    final merged = <PlaceSearchHit>[...localHits];
+    for (final h in onlineHits) {
+      final isDup = merged.any((m) => _approxMeters(m.point, h.point) < 70.0);
+      if (!isDup) {
+        merged.add(h);
+      }
+      if (merged.length >= limit) break;
+    }
+
+    return merged;
+  }
+
+  /// Free Komoot Photon search (fuzzy matching + GPS location bias, Thailand bbox).
+  static Future<List<PlaceSearchHit>> _searchPhoton(
+    String q, {
+    int limit = 6,
+    LatLng? biasPoint,
+  }) async {
     try {
-      final uri = Uri.https('nominatim.openstreetmap.org', '/search', {
+      final params = <String, String>{
+        'q': q,
+        'limit': '$limit',
+        'bbox': '97.3,5.6,105.7,20.5', // Thailand bounding box
+        if (biasPoint != null) 'lat': biasPoint.latitude.toStringAsFixed(5),
+        if (biasPoint != null) 'lon': biasPoint.longitude.toStringAsFixed(5),
+      };
+      final uri = Uri.https('photon.komoot.io', '/api/', params);
+      final res = await http.get(
+        uri,
+        headers: {'User-Agent': 'DeliveryNavigatorPro/4.3 (Android)'},
+      ).timeout(const Duration(seconds: 6));
+      if (res.statusCode != 200) return [];
+
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final features = data['features'] as List? ?? [];
+      final hits = <PlaceSearchHit>[];
+      for (final f in features) {
+        final fm = f as Map<String, dynamic>;
+        final geom = fm['geometry'] as Map<String, dynamic>?;
+        final props = fm['properties'] as Map<String, dynamic>? ?? {};
+        final coords = geom?['coordinates'] as List?;
+        if (coords == null || coords.length < 2) continue;
+        final lng = (coords[0] as num).toDouble();
+        final lat = (coords[1] as num).toDouble();
+        final name = (props['name'] as String? ?? '').trim();
+        final street = (props['street'] as String? ?? '').trim();
+        final district = (props['district'] as String? ??
+                props['locality'] as String? ??
+                '')
+            .trim();
+        final city = (props['city'] as String? ?? '').trim();
+        final state = (props['state'] as String? ?? '').trim();
+        final title = name.isNotEmpty
+            ? name
+            : (street.isNotEmpty ? street : (district.isNotEmpty ? district : q));
+        final sub = [
+          if (street.isNotEmpty && street != title) street,
+          if (district.isNotEmpty && district != title) district,
+          if (city.isNotEmpty && city != title) city,
+          if (state.isNotEmpty && state != city) state,
+        ].join(', ');
+        hits.add(
+          PlaceSearchHit(
+            title: title,
+            subtitle: sub,
+            point: LatLng(lat, lng),
+            source: 'Photon',
+          ),
+        );
+      }
+      return hits;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  /// Free OpenStreetMap Nominatim place search (Thailand prioritized + optional viewbox bias).
+  static Future<List<PlaceSearchHit>> _searchNominatim(
+    String q, {
+    int limit = 6,
+    LatLng? biasPoint,
+  }) async {
+    try {
+      final params = <String, String>{
         'format': 'json',
         'limit': '$limit',
         'countrycodes': 'th',
         'accept-language': 'th',
         'q': q,
-      });
+      };
+      if (biasPoint != null) {
+        // Soft viewbox (~55 km around rider) prioritizes nearby matches without hard-excluding others
+        final left = (biasPoint.longitude - 0.5).toStringAsFixed(4);
+        final right = (biasPoint.longitude + 0.5).toStringAsFixed(4);
+        final top = (biasPoint.latitude + 0.5).toStringAsFixed(4);
+        final bottom = (biasPoint.latitude - 0.5).toStringAsFixed(4);
+        params['viewbox'] = '$left,$top,$right,$bottom';
+      }
+      final uri = Uri.https('nominatim.openstreetmap.org', '/search', params);
       final res = await http.get(
         uri,
-        headers: {'User-Agent': 'DeliveryNavigatorPro/4.0 (Android)'},
-      ).timeout(const Duration(seconds: 8));
+        headers: {'User-Agent': 'DeliveryNavigatorPro/4.3 (Android)'},
+      ).timeout(const Duration(seconds: 7));
       if (res.statusCode != 200) return [];
       final list = jsonDecode(res.body) as List;
       return list.map((e) {
@@ -557,6 +993,7 @@ class LinkParser {
             double.parse(m['lat'] as String),
             double.parse(m['lon'] as String),
           ),
+          source: 'OSM',
         );
       }).toList();
     } catch (_) {
@@ -688,6 +1125,7 @@ class LinkParser {
   static ParsedBatchOrder _buildBatchOrder(int? orderNum, String blockText) {
     final phone = extractPhone(blockText);
     final cod = extractCod(blockText);
+    final (timeType, timeStart, timeEnd) = extractTimeConstraint(blockText);
 
     // Clean phone, explicit COD tags, URLs, and standalone trailing price line
     var cleaned = blockText
@@ -742,6 +1180,9 @@ class LinkParser {
       note: restNote,
       phone: phone,
       codAmount: cod,
+      timeConstraintType: timeType,
+      timeWindowStart: timeStart,
+      timeWindowEnd: timeEnd,
     );
   }
 }

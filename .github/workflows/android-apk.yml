@@ -40,8 +40,13 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Generate Android scaffolding & apply Facebook/Maps Intent Overrides
+      - name: Generate Android scaffolding, Intent Overrides & Permanent Release Signing
         shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           if [[ ! -f android/app/build.gradle.kts && ! -f android/app/build.gradle ]]; then
@@ -62,18 +67,89 @@ jobs:
           rm -f android/app/src/main/java/com/example/delivery_navigator/MainActivity.java
           cp android_overrides/MainActivity.kt android/app/src/main/kotlin/com/example/delivery_navigator/MainActivity.kt
 
-          # Ensure compileSdk = 36 for latest AndroidX/geolocator plugins
-          python3 - <<'PY'
+          # Decode permanent Release Keystore from GitHub Secrets so future APK updates install in-place
+          HAS_RELEASE_KEY="0"
+          if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" && -n "${ANDROID_KEYSTORE_PASSWORD:-}" && -n "${ANDROID_KEY_ALIAS:-}" && -n "${ANDROID_KEY_PASSWORD:-}" ]]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/upload-keystore.jks
+            cat > android/key.properties <<EOF
+          storePassword=${ANDROID_KEYSTORE_PASSWORD}
+          keyPassword=${ANDROID_KEY_PASSWORD}
+          keyAlias=${ANDROID_KEY_ALIAS}
+          storeFile=upload-keystore.jks
+          EOF
+            HAS_RELEASE_KEY="1"
+            echo "Configured permanent Android release keystore."
+          else
+            echo "::warning::Release keystore secrets not available; falling back to debug signing."
+          fi
+
+          # Ensure compileSdk = 36 and wire release signingConfig in build.gradle(.kts)
+          HAS_RELEASE_KEY="$HAS_RELEASE_KEY" python3 - <<'PY'
+          import os
           from pathlib import Path
           import re
 
-          gradle = next((p for p in [Path("android/app/build.gradle.kts"), Path("android/app/build.gradle")] if p.is_file()), None)
+          has_key = os.environ.get("HAS_RELEASE_KEY") == "1"
+          kts = Path("android/app/build.gradle.kts")
+          groovy = Path("android/app/build.gradle")
+          gradle = kts if kts.is_file() else (groovy if groovy.is_file() else None)
+
           if gradle is not None:
               src = gradle.read_text(encoding="utf-8")
-              updated, count = re.subn(r"(?m)^(\s*compileSdk(?:Version)?\s*(?:=|\s)\s*)[^\n]+", r"\g<1>36", src, count=1)
+              src, count = re.subn(r"(?m)^(\s*compileSdk(?:Version)?\s*(?:=|\s)\s*)[^\n]+", r"\g<1>36", src, count=1)
               if count == 1:
-                  gradle.write_text(updated, encoding="utf-8")
                   print(f"Updated compileSdk to 36 in {gradle}")
+
+              if has_key:
+                  if gradle.suffix == ".kts":
+                      imports = "import java.util.Properties\nimport java.io.FileInputStream\n\n"
+                      if "import java.util.Properties" not in src:
+                          src = imports + src
+                      signing_block = """
+              signingConfigs {
+                  create("release") {
+                      val props = Properties()
+                      val propsFile = rootProject.file("key.properties")
+                      props.load(FileInputStream(propsFile))
+                      storeFile = file(props.getProperty("storeFile"))
+                      storePassword = props.getProperty("storePassword")
+                      keyAlias = props.getProperty("keyAlias")
+                      keyPassword = props.getProperty("keyPassword")
+                  }
+              }
+
+              buildTypes {"""
+                      src = src.replace("    buildTypes {", signing_block, 1)
+                      src = src.replace(
+                          'signingConfig = signingConfigs.getByName("debug")',
+                          'signingConfig = signingConfigs.getByName("release")',
+                          1,
+                      )
+                      print("Wired permanent release signingConfig in build.gradle.kts")
+                  else:
+                      signing_block = """
+              signingConfigs {
+                  release {
+                      def props = new Properties()
+                      def propsFile = rootProject.file('key.properties')
+                      props.load(new FileInputStream(propsFile))
+                      storeFile file(props['storeFile'])
+                      storePassword props['storePassword']
+                      keyAlias props['keyAlias']
+                      keyPassword props['keyPassword']
+                  }
+              }
+
+              buildTypes {"""
+                      src = src.replace("    buildTypes {", signing_block, 1)
+                      src = src.replace(
+                          "signingConfig signingConfigs.debug",
+                          "signingConfig signingConfigs.release",
+                          1,
+                      )
+                      print("Wired permanent release signingConfig in build.gradle")
+
+              gradle.write_text(src, encoding="utf-8")
           PY
 
           mkdir -p ~/.gradle/init.d
@@ -97,8 +173,28 @@ jobs:
       - name: Run unit tests
         run: flutter test --reporter expanded
 
-      - name: Build release APK
-        run: flutter build apk --release
+      - name: Build release APK (auto-increment versionCode)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_NUMBER=$((100 + ${{ github.run_number }}))
+          BUILD_NAME="4.3.${{ github.run_number }}"
+          echo "Building Delivery Navigator Pro v${BUILD_NAME} (versionCode=${BUILD_NUMBER})"
+          flutter build apk --release --build-number="${BUILD_NUMBER}" --build-name="${BUILD_NAME}"
+
+      - name: Verify APK Signing Certificate
+        shell: bash
+        env:
+          HAS_SECRET: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        run: |
+          set -euo pipefail
+          APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
+          CERT_INFO=$("$APKSIGNER" verify --print-certs build/app/outputs/flutter-apk/app-release.apk)
+          echo "$CERT_INFO"
+          if [[ "${HAS_SECRET}" == "true" ]] && echo "$CERT_INFO" | grep -q "CN=Android Debug"; then
+            echo "::error::APK was signed with ephemeral debug key instead of permanent release keystore!"
+            exit 1
+          fi
 
       - name: Prepare APK artifact
         run: |
@@ -116,11 +212,11 @@ jobs:
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v4.2.${{ github.run_number }}
-          name: Delivery Navigator Pro v4.2.${{ github.run_number }}
+          tag_name: v4.3.${{ github.run_number }}
+          name: Delivery Navigator Pro v4.3.${{ github.run_number }}
           body: |
-            อัปเดต **Delivery Navigator Pro v4.2** (Build #${{ github.run_number }})
-            - ปรับโฉม UI ใหม่สไตล์แอปเดลิเวอรี่สมัยใหม่ (โทนสีม่วงพรีเมียม + การ์ดโค้ง + ปุ่มใหญ่กดง่าย)
-            - ไอคอนแอปสีม่วงดีไซน์ใหม่
-            - คงทุกฟีเจอร์และขั้นตอนการใช้งานเดิมครบถ้วน (ปักหมุดต่อเนื่อง, จับคู่ออเดอร์, สลับดาวเทียม, ย้ายหมุด, ล็อกลำดับ, Live GPS + เตือน <100 ม., บัญชีแยกสด/โอน/ค่าน้ำมัน & CSV)
+            อัปเดต **Delivery Navigator Pro v4.3.${{ github.run_number }}** (Build #${{ github.run_number }})
+            - เซ็นด้วย Release Keystore ถาวร + เพิ่ม `versionCode` อัตโนมัติ (อัปเดตทับแอปเดิมได้เลย ไม่ต้องลบติดตั้งใหม่)
+            - ซิงค์ออเดอร์อาหาร 2 ทาง + หน้าคัดงานโซน (Zone Pool) ล็อกงานไม่ชนกัน + ปล่อยงานคืนโซน
+            - แยกหลายเจ้า/หลายร้าน, ค่ารอบแบบกำหนดเอง, เวลาจำกัดส่ง + นับถอยหลัง, เรียงจุดใกล้สุด/เส้นตาย, สมุดลูกค้าประจำ, จัดของขึ้นรถ, โหมดกลางแจ้ง (Wakelock/สู้แดด/เสียงพูดไทย) และค้นหาสถานที่ไทยหลายแหล่ง
           files: artifacts/Delivery-Navigator-Pro-release.apk

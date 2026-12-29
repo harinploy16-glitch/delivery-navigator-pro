@@ -210,4 +210,137 @@ class AppTheme {
       ),
     );
   }
+
+  /// High-contrast outdoor theme engineered for glare under direct Thai sunlight.
+  static ThemeData sunlight() {
+    const deepPrimary = Color(0xFF3B0764);
+    const cs = ColorScheme(
+      brightness: Brightness.light,
+      primary: deepPrimary,
+      onPrimary: Colors.white,
+      primaryContainer: Color(0xFFDDD6FE),
+      onPrimaryContainer: Colors.black,
+      secondary: Color(0xFF065F46),
+      onSecondary: Colors.white,
+      secondaryContainer: Color(0xFFD1FAE5),
+      onSecondaryContainer: Colors.black,
+      tertiary: Color(0xFFB45309),
+      onTertiary: Colors.white,
+      error: Color(0xFFB91C1C),
+      onError: Colors.white,
+      surface: Colors.white,
+      onSurface: Colors.black,
+      outline: Colors.black87,
+      outlineVariant: Colors.black45,
+    );
+    return ThemeData(
+      useMaterial3: true,
+      colorScheme: cs,
+      scaffoldBackgroundColor: Colors.white,
+      textTheme: const TextTheme(
+        bodyLarge: TextStyle(color: Colors.black, fontWeight: FontWeight.w600),
+        bodyMedium: TextStyle(color: Colors.black, fontWeight: FontWeight.w600),
+        bodySmall: TextStyle(color: Colors.black87, fontWeight: FontWeight.w600),
+        titleLarge: TextStyle(color: Colors.black, fontWeight: FontWeight.w900),
+        titleMedium: TextStyle(color: Colors.black, fontWeight: FontWeight.w800),
+        titleSmall: TextStyle(color: Colors.black, fontWeight: FontWeight.w800),
+      ),
+      appBarTheme: const AppBarTheme(
+        backgroundColor: Colors.white,
+        foregroundColor: Colors.black,
+        surfaceTintColor: Colors.transparent,
+        elevation: 1,
+        centerTitle: false,
+        titleTextStyle: TextStyle(
+          fontSize: 21,
+          fontWeight: FontWeight.w900,
+          color: Colors.black,
+        ),
+      ),
+      cardTheme: CardThemeData(
+        color: Colors.white,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: const BorderSide(color: Colors.black, width: 1.8),
+        ),
+      ),
+      filledButtonTheme: FilledButtonThemeData(
+        style: FilledButton.styleFrom(
+          minimumSize: const Size(44, 48),
+          textStyle: const TextStyle(
+            fontWeight: FontWeight.w900,
+            fontSize: 14,
+          ),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: const BorderSide(color: Colors.black, width: 1.4),
+          ),
+        ),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: OutlinedButton.styleFrom(
+          foregroundColor: Colors.black,
+          minimumSize: const Size(44, 48),
+          side: const BorderSide(color: Colors.black, width: 1.8),
+          textStyle: const TextStyle(
+            fontWeight: FontWeight.w900,
+            fontSize: 14,
+          ),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+          ),
+        ),
+      ),
+      inputDecorationTheme: InputDecorationTheme(
+        filled: true,
+        fillColor: Colors.white,
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(14),
+          borderSide: const BorderSide(color: Colors.black, width: 1.8),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(14),
+          borderSide: const BorderSide(color: Colors.black, width: 1.6),
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(14),
+          borderSide: const BorderSide(color: deepPrimary, width: 2.4),
+        ),
+      ),
+      navigationBarTheme: NavigationBarThemeData(
+        backgroundColor: Colors.white,
+        surfaceTintColor: Colors.transparent,
+        indicatorColor: const Color(0xFFDDD6FE),
+        elevation: 8,
+        labelTextStyle: WidgetStateProperty.resolveWith((states) {
+          final selected = states.contains(WidgetState.selected);
+          return TextStyle(
+            fontSize: 12.5,
+            fontWeight: FontWeight.w900,
+            color: selected ? deepPrimary : Colors.black87,
+          );
+        }),
+      ),
+      bottomSheetTheme: const BottomSheetThemeData(
+        backgroundColor: Colors.white,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+          side: BorderSide(color: Colors.black, width: 2),
+        ),
+      ),
+      chipTheme: ChipThemeData(
+        side: const BorderSide(color: Colors.black87, width: 1.4),
+        labelStyle: const TextStyle(
+          color: Colors.black,
+          fontWeight: FontWeight.w800,
+        ),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(99),
+        ),
+      ),
+    );
+  }
 }
