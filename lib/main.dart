@@ -2128,6 +2128,53 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
       );
   }
 
+  Future<void> _deferStop(DeliveryStop stop) async {
+    final prevStatus = stop.status;
+    final prevIndex = _stops.indexOf(stop);
+
+    setState(() {
+      stop.status = StopStatus.deferred;
+      if (_approachingStopId == stop.id) _approachingStopId = null;
+      if (prevIndex >= 0 && prevIndex < _stops.length - 1) {
+        _stops.removeAt(prevIndex);
+        _stops.add(stop);
+      }
+    });
+    _recomputeFallbackSummary();
+    await _persist();
+
+    if (!mounted) return;
+    final next = _nextPendingStop;
+    final msg = next == null || next.id == stop.id
+        ? 'เลื่อนส่ง "${stop.displayTitle}" ไว้ท้ายคิวแล้ว'
+        : 'เลื่อนส่ง "${stop.displayTitle}" แล้ว • จุดถัดไป: ${next.displayTitle}';
+
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(msg),
+          behavior: SnackBarBehavior.floating,
+          duration: const Duration(seconds: 5),
+          action: SnackBarAction(
+            label: 'เลิกทำ',
+            onPressed: () async {
+              setState(() {
+                stop.status = prevStatus;
+                final currentIdx = _stops.indexOf(stop);
+                if (currentIdx >= 0 && prevIndex >= 0) {
+                  _stops.removeAt(currentIdx);
+                  _stops.insert(prevIndex.clamp(0, _stops.length), stop);
+                }
+              });
+              _recomputeFallbackSummary();
+              await _persist();
+            },
+          ),
+        ),
+      );
+  }
+
   Future<void> _askFailReason(DeliveryStop stop) async {
     const reasons = [
       'ติดต่อไม่ได้ / ไม่รับสาย',
@@ -2329,10 +2376,9 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
             ListTile(
               leading: const Icon(Icons.pause_circle, color: Colors.orange),
               title: const Text('พักไว้ / เลื่อนส่ง'),
-              onTap: () async {
+              onTap: () {
                 Navigator.pop(ctx);
-                setState(() => stop.status = StopStatus.deferred);
-                await _persist();
+                _deferStop(stop);
               },
             ),
             ListTile(
@@ -4643,6 +4689,83 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                                                 ),
                                               ],
                                             ),
+                                            const SizedBox(height: 6),
+                                            Row(
+                                              children: [
+                                                Expanded(
+                                                  child: OutlinedButton.icon(
+                                                    style: OutlinedButton
+                                                        .styleFrom(
+                                                      foregroundColor:
+                                                          Colors.orange.shade900,
+                                                      side: BorderSide(
+                                                        color: Colors
+                                                            .orange.shade400,
+                                                      ),
+                                                      backgroundColor: Colors
+                                                          .orange
+                                                          .withAlpha(20),
+                                                      visualDensity:
+                                                          VisualDensity.compact,
+                                                      padding: const EdgeInsets
+                                                          .symmetric(
+                                                          vertical: 8,
+                                                          horizontal: 8),
+                                                    ),
+                                                    onPressed: () =>
+                                                        _deferStop(nextStop),
+                                                    icon: const Icon(
+                                                        Icons
+                                                            .pause_circle_outline,
+                                                        size: 16),
+                                                    label: const Text(
+                                                      'เลื่อนส่ง',
+                                                      style: TextStyle(
+                                                          fontSize: 12.5,
+                                                          fontWeight:
+                                                              FontWeight.w800),
+                                                    ),
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 6),
+                                                Expanded(
+                                                  child: OutlinedButton.icon(
+                                                    style: OutlinedButton
+                                                        .styleFrom(
+                                                      foregroundColor:
+                                                          AppTheme.urgentRose,
+                                                      side: BorderSide(
+                                                        color: AppTheme
+                                                            .urgentRose
+                                                            .withAlpha(140),
+                                                      ),
+                                                      backgroundColor: AppTheme
+                                                          .urgentRose
+                                                          .withAlpha(18),
+                                                      visualDensity:
+                                                          VisualDensity.compact,
+                                                      padding: const EdgeInsets
+                                                          .symmetric(
+                                                          vertical: 8,
+                                                          horizontal: 8),
+                                                    ),
+                                                    onPressed: () =>
+                                                        _askFailReason(
+                                                            nextStop),
+                                                    icon: const Icon(
+                                                        Icons.cancel_outlined,
+                                                        size: 16),
+                                                    label: const Text(
+                                                      'ส่งไม่สำเร็จ',
+                                                      style: TextStyle(
+                                                          fontSize: 12.5,
+                                                          fontWeight:
+                                                              FontWeight.w800),
+                                                    ),
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
                                           ],
                                         ),
                                       ),
@@ -4924,8 +5047,11 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
             width: (isUrgentTime || isNearestStop || unpaired) ? 1.5 : 1,
           ),
         ),
-        child: ListTile(
-          contentPadding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              contentPadding: const EdgeInsets.fromLTRB(12, 6, 6, 4),
           leading: SizedBox(
             width: 40,
             height: 40,
@@ -5075,6 +5201,84 @@ class _DeliveryHomePageState extends State<DeliveryHomePage> {
                 ),
             ],
           ),
+        ),
+            if (isActive)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: AppTheme.successEmerald,
+                          side: BorderSide(
+                            color: AppTheme.successEmerald.withAlpha(140),
+                          ),
+                          backgroundColor:
+                              AppTheme.successEmerald.withAlpha(18),
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                              vertical: 5, horizontal: 6),
+                          minimumSize: const Size(0, 32),
+                        ),
+                        onPressed: () => _markDelivered(stop),
+                        icon: const Icon(Icons.check_circle_outline, size: 14),
+                        label: const Text(
+                          'ส่งแล้ว',
+                          style: TextStyle(
+                              fontSize: 11.5, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: Colors.orange.shade900,
+                          side: BorderSide(color: Colors.orange.shade400),
+                          backgroundColor: Colors.orange.withAlpha(20),
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                              vertical: 5, horizontal: 6),
+                          minimumSize: const Size(0, 32),
+                        ),
+                        onPressed: () => _deferStop(stop),
+                        icon:
+                            const Icon(Icons.pause_circle_outline, size: 14),
+                        label: const Text(
+                          'เลื่อนส่ง',
+                          style: TextStyle(
+                              fontSize: 11.5, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: AppTheme.urgentRose,
+                          side: BorderSide(
+                            color: AppTheme.urgentRose.withAlpha(135),
+                          ),
+                          backgroundColor: AppTheme.urgentRose.withAlpha(16),
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                              vertical: 5, horizontal: 6),
+                          minimumSize: const Size(0, 32),
+                        ),
+                        onPressed: () => _askFailReason(stop),
+                        icon: const Icon(Icons.cancel_outlined, size: 14),
+                        label: const Text(
+                          'ไม่สำเร็จ',
+                          style: TextStyle(
+                              fontSize: 11.5, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
         ),
       ),
     );
